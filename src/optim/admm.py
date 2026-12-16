@@ -52,11 +52,13 @@ class SuperADMMOptimizer:
         cg_tol=0.25,
         cg_max_iter=10,
         collect_stats=False,
+        main_block_size=None,
         verbose=False,
         **kwargs,
     ):
         self.kkt_tol = kkt_tol
         self.collect_stats = collect_stats
+        self.main_block_size = main_block_size
         self.admm_config = SuperADMMConfig(
             max_iter=admm_max_iter,
             eps_abs=eps_abs,
@@ -65,6 +67,7 @@ class SuperADMMOptimizer:
             cg_max_iter=cg_max_iter,
             verbose=verbose,
             keep_history=False,
+            collect_stats=collect_stats,
         )
         for key, value in kwargs.items():
             if hasattr(self.admm_config, key):
@@ -103,11 +106,7 @@ class SuperADMMOptimizer:
         alpha = alpha_init
         K_blk = _materialize_gram(K_blk, alpha.size(0), alpha.dtype, alpha.device)
         lower, upper = criterion.box(y)
-        box_lower, box_upper = (
-            (lower, upper)
-            if criterion.box_kind == "unconstrained"
-            else _finite_box(lower, upper)
-        )
+        box_lower, box_upper = lower, upper
         config = self.admm_config
         if "admm_max_iter" in kwargs:
             config = SuperADMMConfig(**{
@@ -134,6 +133,9 @@ class SuperADMMOptimizer:
                     X0=alpha,
                     config=config,
                     extra_diag=hessian,
+                    mu_low=criterion.mu_low,
+                    graph_cache=self.graph_cache,
+                    main_block_size=self.main_block_size,
                 )
                 sweeps += last_res.n_iter
                 pcg_iters += last_res.n_pcg_iters_total

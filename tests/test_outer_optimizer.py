@@ -34,7 +34,7 @@ def test_dense_gram_and_hessian_reach_solver_without_sqp_precheck(monkeypatch):
     K = (K + K.T) / 2
     captured = {}
 
-    def fake_solver(K_arg, Y, lower, upper, X0, config, extra_diag):
+    def fake_solver(K_arg, Y, lower, upper, X0, config, extra_diag, **kwargs):
         captured["K"] = K_arg
         captured["diag"] = torch.diagonal(K_arg) + extra_diag[:, 0]
         return SimpleNamespace(

@@ -118,11 +118,12 @@ class Joker:
             "admm_max_iter", "alpha", "kkt_tol", "eps_abs", "eps_rel",
             "cg_tol", "cg_max_iter", "cg_steps", "window", "collect_stats",
             "stop_mode", "eps_target", "rbound", "rho0", "sigma", "guard",
-            "use_graph", "admm_verbose",
+            "use_graph", "compile_pcg", "admm_verbose",
         )
         opt_kw = {key: kwargs[key] for key in opt_keys if key in kwargs}
         if "admm_verbose" in opt_kw:
             opt_kw["verbose"] = opt_kw.pop("admm_verbose")
+        opt_kw["main_block_size"] = opt_blksz
         self.optim = make_optimizer(optim, **opt_kw)
         if not kwargs.get("quiet", False):
             print(f"Kernel: {self.kernel}")
