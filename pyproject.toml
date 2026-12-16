@@ -1,0 +1,31 @@
+[project]
+name = "joker-v2"
+version = "0.1.0"
+description = "GPU-co-designed exact and approximate kernel machines"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy<2",
+    "pandas",
+    "scikit-learn",
+    "scipy",
+    "tqdm",
+    "torch>=2.12,<2.13",
+    "triton>=3.7,<3.8",
+    "pykeops>=2.3",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+triton = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
