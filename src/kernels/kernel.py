@@ -92,12 +92,12 @@ class KernelBase:
         if KernelBase._use_keops and self._check_keops():
             try:
                 return self._keops_vec_impl(x_i, x_j, v_j)
-            except Exception:
+            except (ImportError, NotImplementedError):
                 pass
         if KernelBase._use_keops:
             try:
                 return self._fused_matvec_impl(x_i, x_j, v_j)
-            except Exception:
+            except (ImportError, NotImplementedError):
                 pass
         return self(x_i, x_j) @ v_j
 
@@ -212,12 +212,13 @@ class KeStudenT(KernelBase):
     def _keops_vec_impl(self, x_i, x_j, v_j):
         from pykeops.torch import LazyTensor, Vi, Vj, Pm
         D, C = x_i.shape[1], v_j.shape[1]
-        xi = Vi(0, D); yj = Vj(1, D); pj = Vj(2, C); g = Pm(3, 1)
+        xi = Vi(0, D); yj = Vj(1, D); pj = Vj(2, C); g = Pm(3, 1); one = Pm(4, 1)
         d2 = ((xi - yj) ** 2).sum()
-        K = 1.0 / (g * d2 + 1.0)
+        K = one / (one + g * d2)
         result = (K * pj).sum_reduction(axis=1)
         return result(x_i, x_j, v_j,
-                      torch.tensor([self.gamma], device=x_i.device, dtype=x_i.dtype))
+                      torch.tensor([self.gamma], device=x_i.device, dtype=x_i.dtype),
+                      torch.ones(1, device=x_i.device, dtype=x_i.dtype))
 
     def _fused_matvec_impl(self, x_i, x_j, v_j):
         d2 = (x_i * x_i).sum(dim=1, keepdim=True) + (x_j * x_j).sum(dim=1) - 2 * x_i @ x_j.t()
@@ -335,12 +336,13 @@ class KeMatern32(KernelBase):
     def _keops_vec_impl(self, x_i, x_j, v_j):
         from pykeops.torch import Vi, Vj, Pm
         D, C = x_i.shape[1], v_j.shape[1]
-        xi = Vi(0, D); yj = Vj(1, D); pj = Vj(2, C); g = Pm(3, 1)
+        xi = Vi(0, D); yj = Vj(1, D); pj = Vj(2, C); g = Pm(3, 1); one = Pm(4, 1)
         r = ((xi - yj) ** 2).sum().sqrt()
-        K = (1 + g * r) * (-g * r).exp()
+        K = (one + g * r) * (-g * r).exp()
         result = (K * pj).sum_reduction(axis=1)
         return result(x_i, x_j, v_j,
-                      torch.tensor([self.gamma], device=x_i.device, dtype=x_i.dtype))
+                      torch.tensor([self.gamma], device=x_i.device, dtype=x_i.dtype),
+                      torch.ones(1, device=x_i.device, dtype=x_i.dtype))
 
     def _fused_matvec_impl(self, x_i, x_j, v_j):
         d2 = (x_i * x_i).sum(dim=1, keepdim=True) + (x_j * x_j).sum(dim=1) - 2 * x_i @ x_j.t()

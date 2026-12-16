@@ -42,7 +42,6 @@ def main():
     parser.add_argument("--b", type=int, default=2048)
     parser.add_argument("--gamma", type=float, default=None)
     parser.add_argument("--dtype", choices=["bf16", "fp16", "tf32", "fp32"], default="bf16")
-    parser.add_argument("--hoisted", action="store_true")
     parser.add_argument("--split-n", type=int, default=None)
     parser.add_argument("--warps", type=int, default=4)
     parser.add_argument("--stages", type=int, default=2)
@@ -71,13 +70,14 @@ def main():
         reference = make_kernel(args.kernel, gamma=gamma, order=args.order)
         torch.cuda.reset_peak_memory_stats()
         t0 = time.perf_counter()
-        result["keops"] = measure(
+        result_key = "reference_dense" if args.kernel == "arccos" else "keops"
+        result[result_key] = measure(
             lambda: reference.kernel_matvec(x[: args.b], x, alpha),
             warmup=2,
             iters=args.iters,
         )
-        result["keops"]["wall_with_compile_s"] = time.perf_counter() - t0
-        result["keops"]["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
+        result[result_key]["wall_with_compile_s"] = time.perf_counter() - t0
+        result[result_key]["peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
         del reference
     else:
         backend = FlashDotKernelBackend(
@@ -87,7 +87,6 @@ def main():
             allow_tf32=args.dtype != "fp32",
             block_size=args.b,
             n_target=1,
-            hoisted=args.hoisted,
             split_n=args.split_n,
             num_warps=args.warps,
             num_stages=args.stages,

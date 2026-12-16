@@ -1,4 +1,4 @@
-from dataclasses import fields
+from dataclasses import fields, replace
 from typing import Callable, Union
 
 import torch
@@ -11,15 +11,6 @@ from .superadmm_qp import SuperADMMConfig, superadmm_box_qp
 
 KBlk = Union[torch.Tensor, Callable, KernelMatvecOperator]
 _GRAM_BYTES_CAP = 1 << 30
-
-
-def _finite_box(lower, upper):
-    margin = torch.finfo(lower.dtype).max / 8
-    lower = lower.clone()
-    upper = upper.clone()
-    lower[~torch.isfinite(lower)] = -margin
-    upper[~torch.isfinite(upper)] = margin
-    return lower, upper
 
 
 def _materialize_gram(K_blk, n, dtype, device):
@@ -113,6 +104,8 @@ class SuperADMMOptimizer:
                 **{f.name: getattr(config, f.name) for f in fields(SuperADMMConfig)},
                 "max_iter": kwargs["admm_max_iter"],
             })
+        if criterion.mu_low is None and config.stop_mode == "eps_cert":
+            config = replace(config, stop_mode="kkt", use_graph=False)
         n_sqp = 1 if criterion.dual_is_quadratic else max_iter
         last_res = None
         sweeps = 0

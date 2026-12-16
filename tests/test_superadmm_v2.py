@@ -128,7 +128,7 @@ def test_graph_matches_eager(m):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_graph_1000_replays_memory_stable():
     K, Y, lower, upper, X0, hessian = _qp(n=32, device="cuda")
-    graph = GraphedDWADMM(32, 1, window=4, cg_steps=4, device="cuda")
+    graph = GraphedDWADMM(32, 1, window=4, cg_steps=4, device="cuda", compile_pcg=True)
     for _ in range(10):
         graph.solve(Q=K, Y=Y, lower=lower, upper=upper, X0=X0, mu_low=0.125,
                     max_iter=4, extra_diag=hessian)
@@ -171,3 +171,16 @@ def test_compiled_pcg_graph_matches_eager():
     )
     torch.testing.assert_close(compiled.Z_best, eager.Z_best, rtol=3e-5, atol=3e-5)
     torch.testing.assert_close(compiled.best_f, eager.best_f, rtol=3e-5, atol=3e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_non_multiple_window_does_not_overshoot_graph_iterations():
+    K, Y, lower, upper, X0, hessian = _qp(n=32, device="cuda")
+    cache = {}
+    cfg = SuperADMMConfig(max_iter=5, cg_steps=4, compile_pcg=False)
+    result = superadmm_box_qp(
+        K, Y, lower, upper, X0=X0, config=cfg, extra_diag=hessian,
+        mu_low=0.125, graph_cache=cache, main_block_size=32,
+    )
+    assert result.n_iter <= 5
+    assert not cache

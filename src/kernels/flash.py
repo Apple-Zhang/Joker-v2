@@ -4,7 +4,7 @@ import torch
 import triton
 
 from .kernel import KeArcCos, KeMatern12, KeRBF, KeStudenT
-from .triton_dot import _flash_dot_matvec_hoisted_kernel, _flash_dot_matvec_kernel
+from .triton_dot import _flash_dot_matvec_kernel
 
 
 class FlashDotKernelBackend:
@@ -17,7 +17,6 @@ class FlashDotKernelBackend:
         block_size=2048,
         n_target=1,
         prepare_fp32=False,
-        hoisted=False,
         split_n=None,
         num_warps=4,
         num_stages=2,
@@ -29,7 +28,6 @@ class FlashDotKernelBackend:
         self.allow_tf32 = allow_tf32
         self.block_size = block_size
         self.n_target = n_target
-        self.hoisted = hoisted
         self.split_n_override = split_n
         self.num_warps = num_warps
         self.num_stages = num_stages
@@ -153,12 +151,8 @@ class FlashDotKernelBackend:
     ):
         n_c_tiles = triton.cdiv(n_cols, 64)
         grid = (triton.cdiv(n_rows, 64), split, n_target)
-        if self.hoisted:
-            launcher = _flash_dot_matvec_hoisted_kernel
-            extra = {"D_LOAD": triton.next_power_of_2(self.d_pad)}
-        else:
-            launcher = _flash_dot_matvec_kernel
-            extra = {"D_CHUNKS": self.d_pad // 32, "BLOCK_D": 32}
+        launcher = _flash_dot_matvec_kernel
+        extra = {"D_CHUNKS": self.d_pad // 32, "BLOCK_D": 32}
         self.last_compiled = launcher[grid](
             r,
             c,

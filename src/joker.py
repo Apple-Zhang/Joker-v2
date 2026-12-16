@@ -168,7 +168,7 @@ class Joker:
     @torch.no_grad()
     def predict_blk(self, data_blk):
         if isinstance(self.kernel, FlashDotKernelBackend):
-            return self.pred_fcn(data_blk.data_store)
+            return self.pred_fcn(data_blk[0].data_store)
         use_sv = type(self) is Joker
         if use_sv:
             self._sv_cache = self._gather_sv()
@@ -214,6 +214,7 @@ class Joker:
         self.fit_history = []
         self._prof = {"n": 0}
         start_time = time.perf_counter()
+        eval_time_total = 0.0
         progress = tqdm(range(max_iter), disable=not kwargs.get("progress", False))
         for e in progress:
             if (
@@ -234,6 +235,7 @@ class Joker:
                 self.avg_beta.copy_(self.beta)
             if verbose_freq > 0 and (e + 1) % verbose_freq == 0:
                 self._sync()
+                eval_start = time.perf_counter()
                 item = {}
                 if val_blk is not None:
                     loss, val_metric = self.validation(val_blk, metric)
@@ -249,7 +251,15 @@ class Joker:
                 if verbose_primal_dual:
                     primal, dual = self.eval_primal_dual()
                     item.update(obj_p=primal, obj_d=dual, gap=primal - dual)
-                record = {"iter": e + 1, "time": time.perf_counter() - start_time, **item}
+                now = time.perf_counter()
+                eval_time_total += now - eval_start
+                record = {
+                    "iter": e + 1,
+                    "time": now - start_time,
+                    "train_time": now - start_time - eval_time_total,
+                    "eval_time": eval_time_total,
+                    **item,
+                }
                 self.fit_history.append(record)
                 progress.set_postfix(**item)
         self._sync()
@@ -344,10 +354,31 @@ class Joker:
         sl = slice(block.start_ind, block.start_ind + block.blk_size)
         alpha = self.alpha[sl]
         label = block.label.to(self.device, dtype=self.dtype)
+        timers = getattr(self, "_component_timers", None)
+        start_event = None
+        if timers is not None:
+            start_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
         with torch.profiler.record_function("1_BACKEND_K_BB"):
             K_blk = self.gram(block)
+        if start_event is not None:
+            end_event = torch.cuda.Event(enable_timing=True)
+            end_event.record()
+            timers["1_BACKEND_K_BB"].append((start_event, end_event))
+        start_event = None
+        if timers is not None:
+            start_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
         with torch.profiler.record_function("2_BACKEND_CROSS_TERM"):
             K_grad_rest = self.kgrad(block) - K_blk @ alpha
+        if start_event is not None:
+            end_event = torch.cuda.Event(enable_timing=True)
+            end_event.record()
+            timers["2_BACKEND_CROSS_TERM"].append((start_event, end_event))
+        start_event = None
+        if timers is not None:
+            start_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
         with torch.profiler.record_function("3_DWADMM_TOTAL"):
             new_alpha = self.optim.minimize(
                 self.criterion,
@@ -359,8 +390,20 @@ class Joker:
                 max_region_size=max_region_size,
                 **kwargs,
             )
+        if start_event is not None:
+            end_event = torch.cuda.Event(enable_timing=True)
+            end_event.record()
+            timers["3_DWADMM_TOTAL"].append((start_event, end_event))
+        start_event = None
+        if timers is not None:
+            start_event = torch.cuda.Event(enable_timing=True)
+            start_event.record()
         with torch.profiler.record_function("4_BACKEND_STATE_UPDATE"):
             self._update_model(new_alpha, block)
+        if start_event is not None:
+            end_event = torch.cuda.Event(enable_timing=True)
+            end_event.record()
+            timers["4_BACKEND_STATE_UPDATE"].append((start_event, end_event))
         self._prof["n"] += 1
 
 
@@ -380,9 +423,10 @@ class InexactJoker(Joker):
         optim="superadmm",
         **kwargs,
     ):
+        incore = kwargs.pop("incore", True)
         super().__init__(
             x, y, dtype, kernel, criterion, data_blksz, opt_blksz,
-            device=device, incore=kwargs.get("incore", True), optim=optim, **kwargs,
+            device=device, incore=incore, optim=optim, **kwargs,
         )
         self.kernel.init_inexact(
             x.size(1), n_features, inexact_type=feature_type,

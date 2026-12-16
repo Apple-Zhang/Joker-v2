@@ -4,7 +4,7 @@ import pytest
 import torch
 
 import optim.admm as admm_module
-from criterion.collections import Huber, LogLoss, MeanSquareError, SquaredHinge
+from criterion.collections import EpsInsensitive, Huber, LogLoss, MeanSquareError, SquaredHinge
 from joker import InexactJoker, Joker
 from kernels.kernel import KeRBF, KernelBase
 from optim.admm import SuperADMMOptimizer, solve_unconstrained_cholesky
@@ -131,3 +131,19 @@ def test_flash_krr_outer_step():
     prediction = model.predict(x[:16])
     assert prediction.shape == (16, 1)
     assert torch.isfinite(prediction).all()
+    model.fit(1, val_x=x[:16], val_y=y[:16], verbose_freq=1)
+    assert "train_time" in model.fit_history[0]
+
+
+def test_svr_without_curvature_uses_kkt_eager():
+    torch.manual_seed(31)
+    x = torch.randn(12, 3, dtype=torch.float64)
+    K = KeRBF(0.4)(x, x)
+    y = torch.randn(12, 1, dtype=torch.float64)
+    alpha = torch.zeros_like(y)
+    optimizer = SuperADMMOptimizer(admm_max_iter=3, cg_max_iter=15, use_graph=False)
+    result = optimizer.minimize(
+        EpsInsensitive(1.0, 0.1), K, torch.randn_like(y), alpha, y, max_iter=1
+    )
+    assert torch.isfinite(result).all()
+    assert (result.abs() <= 1).all()

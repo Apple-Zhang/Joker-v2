@@ -168,7 +168,7 @@ class SuperADMMConfig:
     warm_start: bool = True
     bound_eps: float = 0.0
     use_graph: bool = True
-    compile_pcg: bool = False
+    compile_pcg: bool = True
     keep_history: bool = False
     collect_stats: bool = False
     verbose: bool = False
@@ -511,6 +511,8 @@ class GraphedDWADMM:
         extra_diag=None,
         collect_stats=False,
     ):
+        if max_iter % self.window:
+            raise ValueError("GraphedDWADMM requires max_iter to be a multiple of window")
         lower = _bound(lower, self.b, self.m, self.dtype, self.device)
         upper = _bound(upper, self.b, self.m, self.dtype, self.device)
         initial = _initial_point(X0, lower, upper, 0.0)
@@ -680,6 +682,7 @@ def superadmm_box_qp(
         and config.use_graph
         and Y.is_cuda
         and Y.dtype == torch.float32
+        and config.max_iter % config.window == 0
         and (main_block_size is None or n == main_block_size)
     )
     if can_graph and graph_cache is not None:

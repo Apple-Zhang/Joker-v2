@@ -64,3 +64,15 @@ def test_arccos_orders_cover_zero_norm_and_bounds():
         assert torch.isfinite(actual).all()
         assert (actual >= 0).all()
         assert (actual[0] == 0).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_student_keops_matches_dense_and_stays_fused():
+    torch.manual_seed(8)
+    x = torch.randn(32, 4, device="cuda")
+    v = torch.randn(32, 2, device="cuda")
+    for name in ("student", "matern32"):
+        kernel = make_kernel(name, gamma=0.37)
+        actual = kernel._keops_vec_impl(x, x, v)
+        expected = kernel(x, x) @ v
+        torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-6)
