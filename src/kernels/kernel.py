@@ -18,6 +18,8 @@ def _get_d2_matrix(x: torch.Tensor, y: torch.Tensor):
     d2 = d2x.unsqueeze_(1) + d2y.unsqueeze_(0)
     d2.addmm_(x, y.t(), beta=1, alpha=-2)
     d2.clamp_min_(0)
+    if x is y:
+        d2.diagonal().zero_()
     return d2
 
 def _gaussian(x: torch.Tensor, y: torch.Tensor, gamma: float):
@@ -110,7 +112,7 @@ class KernelBase:
 
     def __str__(self) -> str:
         return f"Kernel({self.name})"
-    
+
 class KeRBF(KernelBase):
     def __init__(self, gamma=1.0):
         super().__init__("rbf")
@@ -160,16 +162,16 @@ class KeLinear(KernelBase):
 
     def __call__(self, x: torch.Tensor, y: torch.Tensor):
         return x @ y.t()
-    
+
     def init_inexact(self, dim: int, n_features: int, device="cuda:0", dtype=torch.float64):
         self.apply_inexact_map: Callable[[torch.Tensor], torch.Tensor] = lambda x: x
-    
+
     def __repr__(self) -> str:
         return f"Kernel({self.name})"
-    
+
     def __str__(self) -> str:
         return f"Kernel({self.name})"
-    
+
 class KePoly(KernelBase):
     def __init__(self, degree=2):
         super().__init__("poly")
@@ -177,13 +179,13 @@ class KePoly(KernelBase):
 
     def __call__(self, x: torch.Tensor, y: torch.Tensor):
         return (x @ y.t() + 1) ** self.degree
-    
+
     def __repr__(self) -> str:
         return f"Kernel({self.name}, degree={self.degree})"
-    
+
     def __str__(self) -> str:
         return f"Kernel({self.name}, degree={self.degree})"
-    
+
 class KeSigmoid(KernelBase):
     def __init__(self, alpha=1.0, beta=0.0):
         super().__init__("sigmoid")
@@ -192,13 +194,13 @@ class KeSigmoid(KernelBase):
 
     def __call__(self, x: torch.Tensor, y: torch.Tensor):
         return torch.tanh(self.alpha * x @ y.t() + self.beta)
-    
+
     def __repr__(self) -> str:
         return f"Kernel({self.name}, alpha={self.alpha}, beta={self.beta})"
-    
+
     def __str__(self) -> str:
         return f"Kernel({self.name}, alpha={self.alpha}, beta={self.beta})"
-    
+
 class KeStudenT(KernelBase):
     def __init__(self, gamma=1.0):
         super().__init__("Student-T")
@@ -267,10 +269,10 @@ class KeLaplace(KernelBase):
             raise NotImplementedError("Fastfood not implemented for Laplace kernel")
         else:
             raise ValueError(f"Unsupported inexact type: {inexact_type}")
-    
+
     def __repr__(self) -> str:
         return f"Kernel({self.name}, gamma={self.gamma})"
-    
+
     def __str__(self) -> str:
         return f"Kernel({self.name}, gamma={self.gamma})"
 
@@ -368,6 +370,8 @@ class KeArcCos(KernelBase):
         inv_x = torch.where(norm_x > 0, norm_x.reciprocal(), torch.zeros_like(norm_x))
         inv_y = torch.where(norm_y > 0, norm_y.reciprocal(), torch.zeros_like(norm_y))
         cos_theta = ((x @ y.T) * inv_x * inv_y.T).clamp_(-1.0, 1.0)
+        if x is y:
+            cos_theta.diagonal().fill_(1.0)
         theta = torch.acos(cos_theta)
         if self.order == 0:
             return torch.where(valid, 1.0 - theta / torch.pi, torch.zeros_like(theta))
