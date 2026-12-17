@@ -30,3 +30,18 @@ def test_explicit_fp64_legacy_flags():
 def test_arccos_cli_order():
     rc = RuntimeConfig(["--kernel", "arccos", "--arc-order", "1"])
     assert rc.get_kernel().order == 1
+
+
+def test_out_of_core_and_rff_flags():
+    assert RuntimeConfig([]).full_config()["incore"] == "auto"
+    assert not RuntimeConfig(["--no-incore"]).full_config()["incore"]
+    assert RuntimeConfig(["--incore"]).full_config()["incore"]
+    rc = RuntimeConfig([
+        "--incore", "auto", "--prefetch-mode", "sync", "--m-chunk", "8192",
+        "--eval_blksz", "1024", "--rff-projection-precision", "fp32",
+    ])
+    kwargs = rc.model_kwargs()
+    assert kwargs["prefetch_mode"] == "sync"
+    assert kwargs["m_chunk"] == 8192
+    assert kwargs["eval_blksz"] == 1024
+    assert kwargs["rff_projection_precision"] == "fp32"

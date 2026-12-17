@@ -5,7 +5,7 @@ import torch
 
 from criterion.collections import SquaredHinge
 from data.prefetch import AsyncBlockPrefetcher, BlockRequest
-from joker import InexactJoker
+from joker import InexactJoker, _auto_incore
 from kernels.kernel import KeLaplace
 
 
@@ -81,3 +81,32 @@ def test_out_of_core_fit_matches_incore(mode):
     assert streamed._train_prefetcher is None
     assert streamed.x.device.type == "cpu"
     assert streamed.y.is_cuda
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_auto_incore_uses_size_and_free_memory(monkeypatch):
+    x = torch.randn(8, 4)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (16 << 30, 24 << 30))
+    assert _auto_incore(x, "cuda")
+    monkeypatch.setattr(torch.Tensor, "numel", lambda self: 1 << 30)
+    assert not _auto_incore(x, "cuda")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_rff_m10_graph_and_tail_remain_feasible():
+    torch.manual_seed(77)
+    x = torch.randn(130, 5)
+    y = torch.sign(torch.randn(130, 10)).clamp_min(-1)
+    model = InexactJoker(
+        x, y, torch.float32, KeLaplace(0.2), SquaredHinge(2.0),
+        n_features=256, opt_blksz=64, data_blksz=64, eval_blksz=64,
+        device="cuda", incore=False, use_graph=True, compile_pcg=False,
+        admm_max_iter=4, window=2, cg_steps=2, quiet=True,
+    )
+    model.fit(4, verbose_freq=0)
+    lower, upper = model.criterion.box(model.y)
+    violation = torch.maximum(lower - model.alpha, model.alpha - upper).clamp_min(0).max()
+    assert violation.item() == 0.0
+    assert torch.isfinite(model.alpha).all()
+    assert torch.isfinite(model.beta).all()
+    assert any(key[0:2] == (64, 10) for key in model.optim.graph_cache)

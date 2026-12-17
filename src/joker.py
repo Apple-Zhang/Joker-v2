@@ -9,14 +9,24 @@ from criterion.collections import LogLoss
 from data.blk import NormalBlocks, data_to_blocks
 from data.prefetch import AsyncBlockPrefetcher, PrefetchBatch
 from kernels.flash import FlashDotKernelBackend
+from kernels.rff import ChunkedRFFBackend
 from kernels.kernel import (
     KeArcCos,
+    KeLaplace,
     KeMatern12,
     KeRBF,
     KeStudenT,
     KernelMatvecOperator,
 )
 from optim import make_optimizer
+
+
+def _auto_incore(x, device):
+    if x.is_cuda or torch.device(device).type != "cuda":
+        return True
+    free_bytes, _ = torch.cuda.mem_get_info(torch.device(device))
+    nbytes = x.numel() * x.element_size()
+    return nbytes < min(4 << 30, free_bytes // 4)
 
 
 class Joker:
@@ -434,12 +444,7 @@ class InexactJoker(Joker):
     ):
         incore = kwargs.pop("incore", "auto")
         if incore == "auto":
-            if x.is_cuda or torch.device(device).type != "cuda":
-                incore = True
-            else:
-                free_bytes, _ = torch.cuda.mem_get_info(torch.device(device))
-                nbytes = x.numel() * x.element_size()
-                incore = nbytes < min(4 << 30, free_bytes // 4)
+            incore = _auto_incore(x, device)
         if not incore and not x.is_cuda:
             if kwargs.get("physical_shuffle", False):
                 raise ValueError("Out-of-core training does not physically shuffle the full dataset")
@@ -447,16 +452,38 @@ class InexactJoker(Joker):
         self.incore = bool(incore)
         self.prefetch_mode = kwargs.get("prefetch_mode", "async")
         self.prefetch_profile = kwargs.get("prefetch_profile", False)
+        self.eval_blksz = kwargs.get("eval_blksz", 4096)
         self._train_prefetcher = None
         self._prefetch_queue = deque()
         super().__init__(
             x, y, dtype, kernel, criterion, data_blksz, opt_blksz,
             device=device, incore=incore, optim=optim, **kwargs,
         )
-        self.kernel.init_inexact(
-            x.size(1), n_features, inexact_type=feature_type,
-            device=device, dtype=dtype,
-        )
+        self.rff_backend = None
+        if (
+            feature_type == "rff"
+            and dtype == torch.float32
+            and self.device.type == "cuda"
+            and isinstance(kernel, (KeRBF, KeLaplace))
+        ):
+            self.rff_backend = ChunkedRFFBackend(
+                kernel,
+                x.size(1),
+                n_features,
+                block_size=opt_blksz,
+                workspace_rows=max(opt_blksz, kwargs.get("eval_blksz", 4096)),
+                n_target=self.n_target,
+                device=self.device,
+                m_chunk=kwargs.get("m_chunk", 16384),
+                cache_cap_bytes=kwargs.get("psi_cache_cap_mib", 1024) << 20,
+                projection_precision=kwargs.get("rff_projection_precision", "auto"),
+                allow_tf32=kwargs.get("allow_tf32", True),
+            )
+        else:
+            self.kernel.init_inexact(
+                x.size(1), n_features, inexact_type=feature_type,
+                device=device, dtype=dtype,
+            )
         self.beta = torch.zeros(
             (n_features, self.n_target), dtype=dtype, device=device
         )
@@ -509,11 +536,17 @@ class InexactJoker(Joker):
     @torch.no_grad()
     def gram(self, block):
         data = block.data.to(self.device, dtype=self.dtype)
+        if self.rff_backend is not None:
+            self._rff_data = data
+            K_blk, self._rff_cross = self.rff_backend.forward_train(data, self.beta)
+            return K_blk
         self._current_feat = self.feature(data)
         return self._current_feat @ self._current_feat.T
 
     @torch.no_grad()
     def kgrad(self, block):
+        if self.rff_backend is not None:
+            return self._rff_cross
         return self._current_feat @ self.beta
 
     @torch.no_grad()
@@ -522,12 +555,22 @@ class InexactJoker(Joker):
 
     @torch.no_grad()
     def _eval_fcn(self, x):
-        return self.feature(x.to(self.device, dtype=self.dtype)) @ self.beta
+        x = x.to(self.device, dtype=self.dtype)
+        if self.rff_backend is not None:
+            return self.rff_backend.forward(x, self.beta)
+        return self.feature(x) @ self.beta
 
     @torch.no_grad()
     def _update_beta(self, old_alpha, new_alpha, block):
-        data = block.data.to(self.device, dtype=self.dtype)
-        self.beta.add_(self.feature(data).T @ (new_alpha - old_alpha))
+        data = getattr(self, "_rff_data", None)
+        if data is None:
+            data = block.data.to(self.device, dtype=self.dtype)
+        delta = new_alpha - old_alpha
+        if self.rff_backend is not None:
+            self.rff_backend.update_theta(self.beta, delta, x=data)
+            self._rff_data = None
+            return
+        self.beta.add_(self.feature(data).T @ delta)
 
     @torch.no_grad()
     def eval_primal_dual(self):
@@ -536,7 +579,7 @@ class InexactJoker(Joker):
         for block in self.data_blocks:
             label = block.label.to(self.device, dtype=self.dtype)
             sl = slice(block.start_ind, block.start_ind + block.blk_size)
-            prediction = self.feature(block.data) @ self.beta
+            prediction = self._eval_fcn(block.data)
             primal = primal + self.criterion.primal_obj(prediction, label)
             dual = dual + self.criterion(self.alpha[sl], label).sum()
         regularization = 0.5 * self.beta.square().sum()

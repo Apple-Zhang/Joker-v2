@@ -262,10 +262,10 @@ class KeLaplace(KernelBase):
     def init_inexact(self, dim: int, n_features: int, device="cuda:0", inexact_type="rff", dtype=torch.float64):
         if inexact_type == "rff":
             cauchy = torch.distributions.cauchy.Cauchy(0, self.gamma)
-            W = cauchy.sample((dim, n_features)).to(device=device, dtype=dtype)
-            b = torch.rand(n_features, device=device, dtype=dtype) * (2 * 3.14159265358979323846)
+            self.W = cauchy.sample((dim, n_features)).to(device=device, dtype=dtype)
+            self.b = torch.rand(n_features, device=device, dtype=dtype) * (2 * 3.14159265358979323846)
             self.apply_inexact_map: Callable[[torch.Tensor], torch.Tensor] = \
-                                    lambda x: torch.cos(torch.mm(x, W) + b) * ((2.0 / n_features) ** 0.5)
+                                    lambda x: torch.cos(torch.mm(x, self.W) + self.b) * ((2.0 / n_features) ** 0.5)
         elif inexact_type == "fastfood":
             raise NotImplementedError("Fastfood not implemented for Laplace kernel")
         else:
