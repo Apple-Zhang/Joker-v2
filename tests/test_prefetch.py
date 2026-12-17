@@ -112,3 +112,25 @@ def test_rff_m10_graph_and_tail_remain_feasible():
     assert torch.isfinite(model.alpha).all()
     assert torch.isfinite(model.beta).all()
     assert any(key[0:2] == (64, 10) for key in model.optim.graph_cache)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_out_of_core_validation_uses_streaming_blocks():
+    torch.manual_seed(55)
+    x = torch.randn(34, 4)
+    y = torch.sign(torch.randn(34, 2)).clamp_min(-1)
+    model = InexactJoker(
+        x, y, torch.float32, KeLaplace(0.2), SquaredHinge(1.0),
+        n_features=32, opt_blksz=8, data_blksz=8, eval_blksz=8,
+        device="cuda", incore=False, use_graph=False, quiet=True,
+    )
+    validation_blocks = model._make_validation_blocks(x, y)
+    assert validation_blocks[0].data_store.device.type == "cpu"
+    model.fit(
+        2, val_x=x, val_y=y, verbose_freq=1,
+        metric=lambda prediction: {"metric_finite": float(torch.isfinite(prediction).all())},
+    )
+    assert len(model.fit_history) == 2
+    assert all(item["metric_finite"] == "1" for item in model.fit_history)
+    assert all(item["finite"] == 1 for item in model.fit_history)
+    assert model._train_prefetcher is None
