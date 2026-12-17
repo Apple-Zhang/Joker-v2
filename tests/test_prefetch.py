@@ -70,7 +70,7 @@ def test_out_of_core_fit_matches_incore(mode):
         torch.manual_seed(91)
         model = InexactJoker(
             x, y, torch.float32, KeLaplace(0.2), SquaredHinge(1.0),
-            n_features=24, opt_blksz=16, data_blksz=16, device="cuda",
+            n_features=24, opt_blksz=16, data_blksz=16, eval_blksz=24, device="cuda",
             incore=incore, prefetch_mode=mode, use_graph=False, quiet=True,
         )
         model.fit(5, verbose_freq=0)
@@ -78,6 +78,8 @@ def test_out_of_core_fit_matches_incore(mode):
     reference, streamed = models
     torch.testing.assert_close(streamed.alpha, reference.alpha, rtol=0, atol=0)
     torch.testing.assert_close(streamed.beta, reference.beta, rtol=0, atol=0)
+    torch.testing.assert_close(streamed.predict(x, y), reference.predict(x, y), rtol=0, atol=0)
+    assert streamed.eval_primal_dual() == reference.eval_primal_dual()
     assert streamed._train_prefetcher is None
     assert streamed.x.device.type == "cpu"
     assert streamed.y.is_cuda

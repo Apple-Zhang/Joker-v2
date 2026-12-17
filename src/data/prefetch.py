@@ -1,5 +1,6 @@
 import queue
 import threading
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -244,6 +245,26 @@ class AsyncBlockPrefetcher:
         handle.compute_done.record(self.compute_stream)
         self._slot_compute_done[batch.slot] = handle.compute_done
         self._slot_active[batch.slot] = None
+
+    def iter_batches(self, blocks):
+        iterator = iter(blocks)
+        pending = deque()
+        for block in iterator:
+            pending.append(self.submit(block))
+            if len(pending) == 2:
+                break
+        while pending:
+            handle = pending.popleft()
+            batch = self.acquire(handle)
+            for block in iterator:
+                pending.append(self.submit(block))
+                break
+            if pending:
+                self.activate(pending[0])
+            try:
+                yield batch
+            finally:
+                self.release(batch)
 
     def timing_ms(self):
         wait = [start.elapsed_time(end) for start, end in self.wait_samples]

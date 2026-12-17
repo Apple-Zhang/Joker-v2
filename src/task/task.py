@@ -1,4 +1,5 @@
 import os
+import time
 import numpy as np
 import torch
 import scipy.io as sio
@@ -156,18 +157,35 @@ class Higgs:
 
 class Cifar5M:
     def __init__(self, do_transform=True, do_target_transform=True):
-        train_0 = np.load(f'{DATA_DIR}/cifar5m/cifar5m_part0.npz')
-        train_1 = np.load(f'{DATA_DIR}/cifar5m/cifar5m_part1.npz')
-        train_2 = np.load(f'{DATA_DIR}/cifar5m/cifar5m_part2.npz')
-        train_3 = np.load(f'{DATA_DIR}/cifar5m/cifar5m_part3.npz')
-        self.X_train = torch.from_numpy(np.concatenate([train_0['X'], train_1['X'], train_2['X'], train_3['X']])).view(-1,3072).float()
-        self.y_train = torch.from_numpy(np.concatenate([train_0['Y'], train_1['Y'], train_2['Y'], train_3['Y']])).long()
-        test_0 = np.load(f'{DATA_DIR}/cifar5m/cifar5m_part4.npz')
-        self.X_test = torch.from_numpy(test_0['X']).view(-1,3072).float()
-        self.y_test = torch.from_numpy(test_0['Y']).float()
+        load_start = time.perf_counter()
+        train_labels = []
+        train_paths = [f'{DATA_DIR}/cifar5m/cifar5m_part{i}.npz' for i in range(4)]
+        for path in train_paths:
+            with np.load(path) as part:
+                train_labels.append(torch.from_numpy(part['Y']))
+        n_train = sum(label.numel() for label in train_labels)
+        self.X_train = torch.empty((n_train, 3072), dtype=torch.float32)
+        self.y_train = torch.cat(train_labels).long()
+        del train_labels
+        offset = 0
+        for path in train_paths:
+            with np.load(path) as part:
+                raw_x = part['X']
+                rows = raw_x.shape[0]
+                target = self.X_train[offset : offset + rows].view(-1, 32, 32, 3)
+                target.copy_(torch.from_numpy(raw_x))
+                offset += rows
+                del raw_x, target
+        with np.load(f'{DATA_DIR}/cifar5m/cifar5m_part4.npz') as test:
+            raw_y = test['Y']
+            self.y_test = torch.from_numpy(raw_y).float()
+            raw_x = test['X']
+            self.X_test = torch.empty((raw_x.shape[0], 3072), dtype=torch.float32)
+            self.X_test.view(-1, 32, 32, 3).copy_(torch.from_numpy(raw_x))
+            del raw_x, raw_y
+        load_done = time.perf_counter()
 
         if do_transform:
-            # inplace normalization to avoid extra memory usage
             xmean = self.X_train.mean(axis=0)
             xstd = self.X_train.std(axis=0)
             self.X_train -= xmean
@@ -176,6 +194,7 @@ class Cifar5M:
             self.X_test /= xstd
         else:
             self.transform = None
+        standardize_done = time.perf_counter()
 
         if do_target_transform:
             self.y_train = F.one_hot(self.y_train.long(), num_classes=10).float()
@@ -187,6 +206,11 @@ class Cifar5M:
             self.y_test -= 1
         else:
             self.target_transform = None
+        self.prep_timing = {
+            "load_convert_s": load_done - load_start,
+            "standardize_s": standardize_done - load_done,
+            "target_transform_s": time.perf_counter() - standardize_done,
+        }
 
     def load_data(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return self.X_train, self.y_train, self.X_test, self.y_test

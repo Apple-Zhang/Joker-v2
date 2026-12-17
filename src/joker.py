@@ -214,9 +214,7 @@ class Joker:
         self.avg_alpha = self.alpha.clone()
         self.avg_beta = self.beta.clone()
         if val_x is not None and val_y is not None:
-            val_x = val_x.to(device=self.device, dtype=self.dtype)
-            val_y = val_y.to(device=self.device, dtype=self.dtype)
-            val_blk = data_to_blocks(val_x, val_y, self.data_blksz, "normal")
+            val_blk = self._make_validation_blocks(val_x, val_y)
         else:
             val_blk = None
         warm_iters = max_iter // 2
@@ -275,6 +273,11 @@ class Joker:
         self._sync()
         self.fit_time = time.perf_counter() - start_time
         return self
+
+    def _make_validation_blocks(self, val_x, val_y):
+        val_x = val_x.to(device=self.device, dtype=self.dtype)
+        val_y = val_y.to(device=self.device, dtype=self.dtype)
+        return data_to_blocks(val_x, val_y, self.data_blksz, "normal")
 
     @torch.no_grad()
     def validation(self, val_blk, metric=None):
@@ -493,6 +496,40 @@ class InexactJoker(Joker):
                 self._update_beta(torch.zeros_like(self.alpha[sl]), self.alpha[sl], block)
         self.pred_fcn = self._eval_fcn
 
+    def _make_validation_blocks(self, val_x, val_y):
+        return data_to_blocks(val_x, val_y, self.eval_blksz, "normal")
+
+    @torch.no_grad()
+    def predict(self, x, y=None):
+        if y is None:
+            y = torch.empty((x.size(0), 0), dtype=self.dtype, device=x.device)
+        return self.predict_blk(data_to_blocks(x, y, self.eval_blksz, "normal"))
+
+    def _prediction_batches(self, data_blk):
+        data_store = data_blk[0].data_store
+        if not data_store.is_cuda and self.device.type == "cuda":
+            with AsyncBlockPrefetcher(
+                data_store,
+                data_blk.block_size,
+                self.device,
+                mode=self.prefetch_mode,
+            ) as prefetcher:
+                for batch in prefetcher.iter_batches(data_blk):
+                    yield batch, self._eval_fcn(batch.data)
+        else:
+            for block in data_blk:
+                yield block, self._eval_fcn(block.data)
+
+    @torch.no_grad()
+    def predict_blk(self, data_blk):
+        prediction = torch.empty(
+            (data_blk.data_num, self.n_target), device=self.device, dtype=self.dtype
+        )
+        for block, values in self._prediction_batches(data_blk):
+            sl = slice(block.start_ind, block.start_ind + block.blk_size)
+            prediction[sl].copy_(values)
+        return prediction
+
     def fit(self, *args, **kwargs):
         if not self.x.is_cuda and self.device.type == "cuda":
             self._train_prefetcher = AsyncBlockPrefetcher(
@@ -576,10 +613,10 @@ class InexactJoker(Joker):
     def eval_primal_dual(self):
         primal = torch.zeros((), device=self.device, dtype=self.dtype)
         dual = torch.zeros((), device=self.device, dtype=self.dtype)
-        for block in self.data_blocks:
+        eval_blocks = data_to_blocks(self.x, self.y, self.eval_blksz, "normal")
+        for block, prediction in self._prediction_batches(eval_blocks):
             label = block.label.to(self.device, dtype=self.dtype)
             sl = slice(block.start_ind, block.start_ind + block.blk_size)
-            prediction = self._eval_fcn(block.data)
             primal = primal + self.criterion.primal_obj(prediction, label)
             dual = dual + self.criterion(self.alpha[sl], label).sum()
         regularization = 0.5 * self.beta.square().sum()

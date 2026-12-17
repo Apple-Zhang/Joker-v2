@@ -1,5 +1,6 @@
 import json
 import random
+import resource
 import subprocess
 import sys
 import time
@@ -33,8 +34,11 @@ def main():
     torch.manual_seed(cfg["seed"])
     task = run_config.get_task()
     X_train, y_train, X_test, y_test = task.load_data()
-    sig2 = torch.mean(torch.pdist(X_train[:10000]) ** 2)
+    pairwise = torch.pdist(X_train[:10000])
+    sig2 = pairwise.square_().mean()
+    del pairwise
     data_prep_s = time.perf_counter() - data_start
+    data_prep_peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
     print(
         f"data train={tuple(X_train.shape)} test={tuple(X_test.shape)} "
         f"gamma={1 / sig2.item():.9g} prep_s={data_prep_s:.3f}",
@@ -116,6 +120,14 @@ def main():
         "fit_internal_s": model.fit_time,
         "prediction_eval_s": prediction_eval_s,
         "data_prep_s": data_prep_s,
+        "data_prep_peak_rss_bytes": data_prep_peak_rss,
+        "data_prep_timing": getattr(task, "prep_timing", None),
+        "incore_actual": getattr(model, "incore", True),
+        "rff_projection_precision_actual": getattr(
+            getattr(model, "rff_backend", None), "projection_precision", None
+        ),
+        "rff_cache_enabled": getattr(getattr(model, "rff_backend", None), "cache_enabled", None),
+        "prefetch_stats": getattr(model, "prefetch_stats", None),
         "ms_per_outer": 1000 * fit_wall_s / cfg["max_iter"],
         "peak_memory_allocated_bytes": torch.cuda.max_memory_allocated(cfg["device"]) if cfg["device"].type == "cuda" else 0,
         "peak_memory_reserved_bytes": torch.cuda.max_memory_reserved(cfg["device"]) if cfg["device"].type == "cuda" else 0,
