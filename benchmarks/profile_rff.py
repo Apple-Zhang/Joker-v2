@@ -22,7 +22,7 @@ from task.task import Cifar5M
 LABELS = ["1_BACKEND_K_BB", "2_BACKEND_CROSS_TERM", "3_DWADMM_TOTAL", "4_BACKEND_STATE_UPDATE"]
 
 
-def measure_mode(X, y, gamma, args, mode):
+def measure_mode(X, y, gamma, args, mode, eval_data=None):
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     torch.cuda.reset_peak_memory_stats()
@@ -111,12 +111,36 @@ def measure_mode(X, y, gamma, args, mode):
         item["percent_of_labeled_gpu"] = 100 * item["gpu_total_ms"] / max(component_total, 1e-30)
         item["percent_of_wall"] = 100 * item["gpu_total_ms"] / max(elapsed * 1000, 1e-30)
     wait_total = sum(wait)
+    evaluation = None
+    if eval_data is not None and mode == "async":
+        eval_x, eval_y = eval_data
+        eval_start = time.perf_counter()
+        prediction = model.predict(eval_x, eval_y)
+        torch.cuda.synchronize()
+        prediction_s = time.perf_counter() - eval_start
+        prediction_finite = bool(torch.isfinite(prediction).all().item())
+        del prediction
+        eval_start = time.perf_counter()
+        primal, dual = model.eval_primal_dual()
+        torch.cuda.synchronize()
+        objective_s = time.perf_counter() - eval_start
+        evaluation = {
+            "prediction_s": prediction_s,
+            "prediction_finite": prediction_finite,
+            "primal_dual_s": objective_s,
+            "primal_objective": primal,
+            "dual_objective": dual,
+        }
     result = {
         "mode": mode,
         "range_name": range_name,
         "wall_s": elapsed,
         "ms_per_step": elapsed * 1000 / args.steps,
         "projected_15000_train_s": elapsed * 15000 / args.steps,
+        "projected_15000_total_s": elapsed * 15000 / args.steps + (
+            evaluation["prediction_s"] + evaluation["primal_dual_s"] if evaluation else 0.0
+        ),
+        "evaluation": evaluation,
         "components": components,
         "rff_forward_mean_ms": components[LABELS[0]]["gpu_mean_ms"] + components[LABELS[1]]["gpu_mean_ms"],
         "dwadmm_mean_ms": components[LABELS[2]]["gpu_mean_ms"],
@@ -131,8 +155,6 @@ def measure_mode(X, y, gamma, args, mode):
         "unlabeled_wall_ms_per_step": elapsed * 1000 / args.steps
         - sum(item["gpu_mean_ms"] for item in components.values())
         - statistics.mean(wait),
-        "peak_memory_allocated_bytes": torch.cuda.max_memory_allocated(),
-        "peak_memory_reserved_bytes": torch.cuda.max_memory_reserved(),
         "projection_precision": model.rff_backend.projection_precision,
         "cache_enabled": model.rff_backend.cache_enabled,
         "cache_bytes": model.rff_backend.psi_cache.numel() * 2 if model.rff_backend.cache_enabled else 0,
@@ -143,6 +165,8 @@ def measure_mode(X, y, gamma, args, mode):
     lower, upper = model.criterion.box(model.y)
     violation = torch.maximum(lower - model.alpha, model.alpha - upper).clamp_min(0).max()
     result["box_violation"] = float(violation.item())
+    result["peak_memory_allocated_bytes"] = torch.cuda.max_memory_allocated()
+    result["peak_memory_reserved_bytes"] = torch.cuda.max_memory_reserved()
     prefetcher.close()
     model._train_prefetcher = None
     model._prefetch_queue.clear()
@@ -163,12 +187,14 @@ def main():
     parser.add_argument("--c", type=float, default=8.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--torch-profile", action="store_true")
+    parser.add_argument("--measure-eval", action="store_true")
     parser.add_argument("--trace-dir", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
     load_start = time.perf_counter()
     task = Cifar5M()
     X, y = task.X_train, task.y_train
+    eval_data = (task.X_test, task.y_test) if args.measure_eval else None
     pairwise = torch.pdist(X[:10000])
     gamma = pairwise.square_().mean().reciprocal().item()
     del pairwise, task
@@ -178,7 +204,7 @@ def main():
     modes = ("sync", "async") if args.mode == "both" else (args.mode,)
     results = []
     for mode in modes:
-        results.append(measure_mode(X, y, gamma, args, mode))
+        results.append(measure_mode(X, y, gamma, args, mode, eval_data=eval_data))
         gc.collect()
         torch.cuda.empty_cache()
     payload = {
