@@ -11,6 +11,16 @@ from static_config import DATA_DIR, MACHINE_NAME
 from task.task import make_task
 
 
+def _parse_incore(value):
+    if value == "auto":
+        return value
+    if value.lower() in ("true", "1", "yes"):
+        return True
+    if value.lower() in ("false", "0", "no"):
+        return False
+    raise argparse.ArgumentTypeError("incore must be auto, true, or false")
+
+
 class RuntimeConfig:
     def __init__(self, args=None):
         parser = argparse.ArgumentParser(description="Joker-v2")
@@ -38,14 +48,21 @@ class RuntimeConfig:
         p.add_argument("--n_rff", type=int, default=-1)
         p.add_argument("--n_fastfood", type=int, default=-1)
         p.add_argument("--data_blksz", type=int, default=2048)
+        p.add_argument("--eval_blksz", type=int, default=4096)
         p.add_argument("--blksz", type=int, default=2048)
+        p.add_argument("--m-chunk", type=int, default=16384)
+        p.add_argument("--psi-cache-cap-mib", type=int, default=1024)
+        p.add_argument("--prefetch-mode", choices=["async", "sync"], default="async")
+        p.add_argument("--prefetch-profile", action="store_true")
+        p.add_argument("--rff-projection-precision", choices=["auto", "fp32", "tf32"], default="auto")
         p.add_argument("--blk_strategy", default="random", choices=["random", "cyclic"])
         p.add_argument("--max_iter", type=int, default=10000)
         p.add_argument("--max_iter_subprob", "--sub", type=int, default=None)
         p.add_argument("--optim", default="superadmm", choices=["superadmm", "admm"])
         p.add_argument("--device", default="cuda:0")
         p.add_argument("--dtype", default="float32", choices=["float32", "float64", "double"])
-        p.add_argument("--incore", action=argparse.BooleanOptionalAction, default=True)
+        p.add_argument("--incore", nargs="?", const=True, default="auto", type=_parse_incore)
+        p.add_argument("--no-incore", dest="incore", action="store_false")
         p.add_argument("--do_transform", action=argparse.BooleanOptionalAction, default=True)
         p.add_argument("--do_target_transform", action=argparse.BooleanOptionalAction, default=True)
         p.add_argument("--kernel-backend", default="auto", choices=["auto", "flash", "dense", "keops"])
@@ -125,7 +142,8 @@ class RuntimeConfig:
             "cg_tol", "cg_max_iter", "cg_steps", "window", "use_graph", "compile_pcg",
             "collect_stats", "admm_verbose", "sv_tol", "kernel_backend", "storage_dtype",
             "allow_tf32", "split_n", "kernel_warps", "kernel_stages", "precision_schedule",
-            "physical_shuffle", "seed",
+            "physical_shuffle", "seed", "eval_blksz", "m_chunk", "psi_cache_cap_mib",
+            "prefetch_mode", "prefetch_profile", "rff_projection_precision",
         )
         kwargs = {key: cfg[key] for key in keys if cfg.get(key) is not None}
         kwargs["stop_mode"] = cfg["stop_mode"]

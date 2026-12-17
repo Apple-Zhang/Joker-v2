@@ -1,11 +1,13 @@
 import random
 import time
+from collections import deque
 
 import torch
 from tqdm import tqdm
 
 from criterion.collections import LogLoss
 from data.blk import NormalBlocks, data_to_blocks
+from data.prefetch import AsyncBlockPrefetcher, PrefetchBatch
 from kernels.flash import FlashDotKernelBackend
 from kernels.kernel import (
     KeArcCos,
@@ -44,12 +46,10 @@ class Joker:
         self.precision_schedule = kwargs.get("precision_schedule", "bf16")
         seed = int(kwargs.get("seed", 42))
         random.seed(seed)
-        if incore:
-            self.x = x.to(self.device)
-            self.y = y.to(self.device)
-        else:
-            self.x = x
-            self.y = y
+        if incore == "auto":
+            incore = True
+        self.x = x.to(self.device) if incore else x
+        self.y = y.to(self.device) if incore or kwargs.get("labels_incore", False) else y
         backend = kwargs.get("kernel_backend", "auto")
         flash_eligible = (
             type(self) is Joker
@@ -343,14 +343,22 @@ class Joker:
         self._update_beta(old_alpha, new_alpha, block)
         self.alpha[sl].copy_(new_alpha)
 
+    def _sample_block(self, blk_strategy):
+        if blk_strategy == "random":
+            return self.opt_blocks.random_pick()
+        if blk_strategy in ("cyclic", "cylic"):
+            return self.opt_blocks.next()
+        raise NotImplementedError(f"Unsupported block strategy: {blk_strategy}")
+
+    def _next_opt_block(self, blk_strategy):
+        return self._sample_block(blk_strategy)
+
+    def _release_opt_block(self, block):
+        pass
+
     @torch.no_grad()
     def _fit_one_block(self, blk_strategy, max_iter_subprob, max_region_size, **kwargs):
-        if blk_strategy == "random":
-            block = self.opt_blocks.random_pick()
-        elif blk_strategy in ("cyclic", "cylic"):
-            block = self.opt_blocks.next()
-        else:
-            raise NotImplementedError(f"Unsupported block strategy: {blk_strategy}")
+        block = self._next_opt_block(blk_strategy)
         sl = slice(block.start_ind, block.start_ind + block.blk_size)
         alpha = self.alpha[sl]
         label = block.label.to(self.device, dtype=self.dtype)
@@ -405,6 +413,7 @@ class Joker:
             end_event.record()
             timers["4_BACKEND_STATE_UPDATE"].append((start_event, end_event))
         self._prof["n"] += 1
+        self._release_opt_block(block)
 
 
 class InexactJoker(Joker):
@@ -423,7 +432,23 @@ class InexactJoker(Joker):
         optim="superadmm",
         **kwargs,
     ):
-        incore = kwargs.pop("incore", True)
+        incore = kwargs.pop("incore", "auto")
+        if incore == "auto":
+            if x.is_cuda or torch.device(device).type != "cuda":
+                incore = True
+            else:
+                free_bytes, _ = torch.cuda.mem_get_info(torch.device(device))
+                nbytes = x.numel() * x.element_size()
+                incore = nbytes < min(4 << 30, free_bytes // 4)
+        if not incore and not x.is_cuda:
+            if kwargs.get("physical_shuffle", False):
+                raise ValueError("Out-of-core training does not physically shuffle the full dataset")
+            kwargs["labels_incore"] = True
+        self.incore = bool(incore)
+        self.prefetch_mode = kwargs.get("prefetch_mode", "async")
+        self.prefetch_profile = kwargs.get("prefetch_profile", False)
+        self._train_prefetcher = None
+        self._prefetch_queue = deque()
         super().__init__(
             x, y, dtype, kernel, criterion, data_blksz, opt_blksz,
             device=device, incore=incore, optim=optim, **kwargs,
@@ -440,6 +465,46 @@ class InexactJoker(Joker):
                 sl = slice(block.start_ind, block.start_ind + block.blk_size)
                 self._update_beta(torch.zeros_like(self.alpha[sl]), self.alpha[sl], block)
         self.pred_fcn = self._eval_fcn
+
+    def fit(self, *args, **kwargs):
+        if not self.x.is_cuda and self.device.type == "cuda":
+            self._train_prefetcher = AsyncBlockPrefetcher(
+                self.x,
+                self.opt_blksz,
+                self.device,
+                mode=self.prefetch_mode,
+                profile=self.prefetch_profile,
+            )
+        try:
+            return super().fit(*args, **kwargs)
+        finally:
+            if self._train_prefetcher is not None:
+                self._train_prefetcher.close()
+                self.prefetch_stats = {
+                    **self._train_prefetcher.timing_ms(),
+                    "cpu_staging_stall_s": self._train_prefetcher.cpu_staging_stall_s,
+                }
+                self._train_prefetcher = None
+                self._prefetch_queue.clear()
+
+    def _next_opt_block(self, blk_strategy):
+        if self._train_prefetcher is None:
+            return self._sample_block(blk_strategy)
+        while len(self._prefetch_queue) < 2:
+            self._prefetch_queue.append(
+                self._train_prefetcher.submit(self._sample_block(blk_strategy))
+            )
+        handle = self._prefetch_queue.popleft()
+        batch = self._train_prefetcher.acquire(handle)
+        self._prefetch_queue.append(
+            self._train_prefetcher.submit(self._sample_block(blk_strategy))
+        )
+        self._train_prefetcher.activate(self._prefetch_queue[0])
+        return batch
+
+    def _release_opt_block(self, block):
+        if isinstance(block, PrefetchBatch) and self._train_prefetcher is not None:
+            self._train_prefetcher.release(block)
 
     @torch.no_grad()
     def gram(self, block):
