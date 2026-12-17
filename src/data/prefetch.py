@@ -213,7 +213,12 @@ class AsyncBlockPrefetcher:
             compute_done = self._slot_compute_done[slot]
             if compute_done is not None:
                 compute_done.synchronize()
+            if self.profile:
+                handle.h2d_start = torch.cuda.Event(enable_timing=True)
+                handle.h2d_start.record(self.compute_stream)
             self.gpu[slot, :size].copy_(self.host[slot, :size], non_blocking=False)
+            handle.h2d_done = torch.cuda.Event(enable_timing=self.profile)
+            handle.h2d_done.record(self.compute_stream)
             self.compute_stream.synchronize()
             self._free_slots.append(slot)
         handle.launched = True
@@ -235,6 +240,9 @@ class AsyncBlockPrefetcher:
                 wait_done.record(self.compute_stream)
                 self.wait_samples.append((wait_start, wait_done))
                 self.h2d_samples.append((handle.h2d_start, handle.h2d_done))
+        elif self.profile:
+            self.wait_samples.append((handle.h2d_start, handle.h2d_done))
+            self.h2d_samples.append((handle.h2d_start, handle.h2d_done))
         return PrefetchBatch(self.gpu[slot, :size], handle.request, slot, handle)
 
     def release(self, batch):

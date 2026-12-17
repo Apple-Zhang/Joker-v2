@@ -27,7 +27,7 @@ def test_prefetch_matches_synchronous_slices_and_indices(mode, steps):
             indices = torch.randperm(x.size(0), generator=generator)[:size]
             requests.append(BlockRequest(0, size, indices=indices))
     actual = []
-    with AsyncBlockPrefetcher(x, 64, mode=mode, profile=(mode == "async")) as prefetcher:
+    with AsyncBlockPrefetcher(x, 64, mode=mode, profile=True) as prefetcher:
         for request in requests:
             handle = prefetcher.submit(request)
             batch = prefetcher.acquire(handle)
@@ -41,10 +41,9 @@ def test_prefetch_matches_synchronous_slices_and_indices(mode, steps):
     assert worker is None or not worker.is_alive()
     corruption = torch.stack([value.abs().max() for value in actual])
     assert corruption.max().item() == 0.0
-    if mode == "async":
-        timings = prefetcher.timing_ms()
-        assert len(timings["h2d_wait_ms"]) == steps
-        assert len(timings["h2d_copy_ms"]) == steps
+    timings = prefetcher.timing_ms()
+    assert len(timings["h2d_wait_ms"]) == steps
+    assert len(timings["h2d_copy_ms"]) == steps
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
