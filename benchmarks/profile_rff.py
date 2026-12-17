@@ -148,8 +148,6 @@ def measure_mode(X, y, gamma, args, mode):
     model._prefetch_queue.clear()
     print(json.dumps(result, indent=2), flush=True)
     del model, prefetcher
-    gc.collect()
-    torch.cuda.empty_cache()
     return result
 
 
@@ -178,7 +176,11 @@ def main():
     prep_s = time.perf_counter() - load_start
     print(f"CIFAR ready gamma={gamma:.9g} prep_s={prep_s:.3f}", flush=True)
     modes = ("sync", "async") if args.mode == "both" else (args.mode,)
-    results = [measure_mode(X, y, gamma, args, mode) for mode in modes]
+    results = []
+    for mode in modes:
+        results.append(measure_mode(X, y, gamma, args, mode))
+        gc.collect()
+        torch.cuda.empty_cache()
     payload = {
         "config": vars(args),
         "gamma": gamma,
