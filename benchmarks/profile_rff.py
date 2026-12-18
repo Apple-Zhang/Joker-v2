@@ -53,7 +53,7 @@ def measure_mode(X, y, gamma, args, mode, eval_data=None):
     warm_iters = (args.warmup + args.steps) // 2
 
     def step(e):
-        model._fit_one_block("random", 1, 16.0)
+        model._fit_one_block("random", 1)
         if e >= warm_iters:
             t = 1.0 / (e - warm_iters + 1)
             model.avg_alpha.mul_(1.0 - t).add_(model.alpha, alpha=t)

@@ -99,10 +99,10 @@ class RuntimeConfig:
         p.add_argument("--validate-during-fit", action="store_true")
         p.add_argument("--progress", action="store_true")
         p.add_argument("--sv_tol", type=float, default=None)
-        p.add_argument("--max_trust_region_size", type=float, default=16)
-        p.add_argument("--region_shrink_freq", type=int, default=1000)
-        p.add_argument("--region_shrink_rate", type=float, default=0.5)
-        p.add_argument("--box_mode", default="face", choices=["face", "stop"])
+        p.add_argument("--max_trust_region_size", type=float, default=16, help=argparse.SUPPRESS)
+        p.add_argument("--region_shrink_freq", type=int, default=1000, help=argparse.SUPPRESS)
+        p.add_argument("--region_shrink_rate", type=float, default=0.5, help=argparse.SUPPRESS)
+        p.add_argument("--box_mode", default="face", choices=["face", "stop"], help=argparse.SUPPRESS)
         p.add_argument("--no-keops", action="store_true")
         p.add_argument("--output", type=Path, default=None)
         p.add_argument("--csv", action="store_true")
@@ -137,7 +137,7 @@ class RuntimeConfig:
     def model_kwargs(self):
         cfg = self.config
         keys = (
-            "optim", "box_mode", "admm_max_iter", "alpha", "stop_mode", "eps_target",
+            "optim", "admm_max_iter", "alpha", "stop_mode", "eps_target",
             "rbound", "rho0", "sigma", "guard", "eps_abs", "eps_rel", "kkt_tol",
             "cg_tol", "cg_max_iter", "cg_steps", "window", "use_graph", "compile_pcg",
             "collect_stats", "admm_verbose", "sv_tol", "kernel_backend", "storage_dtype",

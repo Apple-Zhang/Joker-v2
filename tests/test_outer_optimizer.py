@@ -27,7 +27,7 @@ def test_rhs_eliminates_duplicate_block_matvec():
     torch.testing.assert_close(actual, expected)
 
 
-def test_dense_gram_and_hessian_reach_solver_without_sqp_precheck(monkeypatch):
+def test_dense_gram_and_hessian_reach_solver(monkeypatch):
     torch.manual_seed(1)
     n = 8
     K = torch.exp(-torch.cdist(torch.randn(n, 3), torch.randn(n, 3)).square())
@@ -45,7 +45,6 @@ def test_dense_gram_and_hessian_reach_solver_without_sqp_precheck(monkeypatch):
 
     monkeypatch.setattr(admm_module, "superadmm_box_qp", fake_solver)
     optimizer = SuperADMMOptimizer(collect_stats=False)
-    optimizer.check_optimality = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("unexpected precheck"))
     alpha = torch.zeros(n, 1)
     y = torch.randn(n, 1)
     result = optimizer.minimize(Huber(2.0), K, torch.randn(n, 1), alpha, y)
@@ -147,3 +146,56 @@ def test_svr_without_curvature_uses_kkt_eager():
     )
     assert torch.isfinite(result).all()
     assert (result.abs() <= 1).all()
+
+
+def _make_legacy_fit_model(x, y):
+    return Joker(
+        x, y, torch.float64, KeRBF(0.2), Huber(1.0),
+        opt_blksz=8, data_blksz=8, device="cpu", physical_shuffle=False,
+        kernel_backend="dense", admm_max_iter=4, cg_max_iter=8,
+        use_graph=False, compile_pcg=False, quiet=True,
+    )
+
+
+def test_legacy_fit_arguments_match_clean_call():
+    torch.manual_seed(41)
+    x = torch.randn(24, 3, dtype=torch.float64)
+    y = torch.randn(24, 1, dtype=torch.float64)
+    clean = _make_legacy_fit_model(x, y)
+    legacy_positional = _make_legacy_fit_model(x, y)
+    legacy_keyword = _make_legacy_fit_model(x, y)
+
+    clean.fit(3, max_iter_subprob=2, blk_strategy="cyclic", verbose_freq=0)
+    legacy_positional.fit(3, 2, 16.0, 1000, 0.5, "cyclic", verbose_freq=0)
+    legacy_keyword.fit(
+        3, max_iter_subprob=2, max_region_size=32.0,
+        region_shrink_freq=500, region_shrink_rate=0.25,
+        blk_strategy="cyclic", verbose_freq=0,
+    )
+
+    for model in (legacy_positional, legacy_keyword):
+        torch.testing.assert_close(model.alpha, clean.alpha, rtol=0, atol=0)
+        torch.testing.assert_close(model.beta, clean.beta, rtol=0, atol=0)
+        torch.testing.assert_close(model.predict(x), clean.predict(x), rtol=0, atol=0)
+
+
+def test_fit_does_not_forward_trust_region_arguments(monkeypatch):
+    torch.manual_seed(42)
+    x = torch.randn(16, 3, dtype=torch.float64)
+    y = torch.randn(16, 1, dtype=torch.float64)
+    model = _make_legacy_fit_model(x, y)
+    captured = {}
+    minimize = model.optim.minimize
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return minimize(*args, **kwargs)
+
+    monkeypatch.setattr(model.optim, "minimize", spy)
+    model.fit(
+        1, max_iter_subprob=2, max_region_size=16.0,
+        region_shrink_freq=1000, region_shrink_rate=0.5,
+        blk_strategy="cyclic", verbose_freq=0,
+    )
+    assert captured["max_iter"] == 2
+    assert "max_region_size" not in captured

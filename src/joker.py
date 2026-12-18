@@ -233,7 +233,7 @@ class Joker:
                 self.kernel.switch_precision(
                     torch.float32, allow_tf32=self.precision_schedule == "bf16_tf32"
                 )
-            self._fit_one_block(blk_strategy, max_iter_subprob, max_region_size)
+            self._fit_one_block(blk_strategy, max_iter_subprob)
             if e >= warm_iters:
                 t = 1.0 / (e - warm_iters + 1)
                 self.avg_alpha.mul_(1.0 - t).add_(self.alpha, alpha=t)
@@ -370,7 +370,7 @@ class Joker:
         pass
 
     @torch.no_grad()
-    def _fit_one_block(self, blk_strategy, max_iter_subprob, max_region_size, **kwargs):
+    def _fit_one_block(self, blk_strategy, max_iter_subprob, **kwargs):
         block = self._next_opt_block(blk_strategy)
         sl = slice(block.start_ind, block.start_ind + block.blk_size)
         alpha = self.alpha[sl]
@@ -408,7 +408,6 @@ class Joker:
                 alpha,
                 label,
                 max_iter=max_iter_subprob,
-                max_region_size=max_region_size,
                 **kwargs,
             )
         if start_event is not None:

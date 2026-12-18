@@ -79,10 +79,7 @@ def main():
     model.fit(
         max_iter=cfg["max_iter"],
         max_iter_subprob=cfg["max_iter_subprob"],
-        max_region_size=cfg["max_trust_region_size"],
         verbose_freq=cfg["verbose_freq"],
-        region_shrink_freq=cfg["region_shrink_freq"],
-        region_shrink_rate=cfg["region_shrink_rate"],
         blk_strategy=cfg["blk_strategy"],
         val_x=X_test if cfg["validate_during_fit"] else None,
         val_y=y_test if cfg["validate_during_fit"] else None,

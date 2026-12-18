@@ -49,7 +49,7 @@ def main():
     model._prof = {"n": 0}
 
     def step(e):
-        model._fit_one_block("random", 1, 16.0)
+        model._fit_one_block("random", 1)
         if e >= 5:
             t = 1.0 / (e - 5 + 1)
             model.avg_alpha.mul_(1 - t).add_(model.alpha, alpha=t)

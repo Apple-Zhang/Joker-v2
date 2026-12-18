@@ -66,12 +66,6 @@ class SuperADMMOptimizer:
         self.last_call = {}
         self.graph_cache = {}
 
-    def check_optimality(self, alpha, grad, lower, upper, tol=1e-6):
-        projected = grad.clone()
-        projected[alpha <= lower + tol].clamp_(min=0)
-        projected[alpha >= upper - tol].clamp_(max=0)
-        return projected.abs().max().item() < tol
-
     @staticmethod
     def _quadratic_rhs(alpha, grad_f, hessian, K_grad_rest):
         return hessian * alpha - grad_f - K_grad_rest

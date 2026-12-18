@@ -1,5 +1,6 @@
 import torch
 
+from optim import make_optimizer
 from run_config import RuntimeConfig
 
 
@@ -45,3 +46,24 @@ def test_out_of_core_and_rff_flags():
     assert kwargs["m_chunk"] == 8192
     assert kwargs["eval_blksz"] == 1024
     assert kwargs["rff_projection_precision"] == "fp32"
+
+
+def test_legacy_trust_region_flags_are_accepted_but_not_forwarded():
+    rc = RuntimeConfig([
+        "--max_trust_region_size", "32", "--region_shrink_freq", "500",
+        "--region_shrink_rate", "0.25", "--box_mode", "stop",
+    ])
+    cfg = rc.full_config()
+    assert cfg["max_trust_region_size"] == 32
+    assert cfg["region_shrink_freq"] == 500
+    assert cfg["region_shrink_rate"] == 0.25
+    assert cfg["box_mode"] == "stop"
+    assert "box_mode" not in rc.model_kwargs()
+    optimizer = make_optimizer(box_mode=cfg["box_mode"])
+    assert not hasattr(optimizer.admm_config, "box_mode")
+    help_text = rc.parser.format_help()
+    for option in (
+        "--max_trust_region_size", "--region_shrink_freq",
+        "--region_shrink_rate", "--box_mode",
+    ):
+        assert option not in help_text
