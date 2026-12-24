@@ -1,0 +1,433 @@
+\chapter{GPU 基础概念与加速原理}
+\label{app:gpu}
+
+本附录建立读懂正文所需的 GPU 硬件与执行模型概念，覆盖四个问题：Triton 的一行张量表达式对应哪组线程在矩阵的哪一块上工作；为什么 \fn{split=1} 只用到 25\% 的 SM、闲置 75\%，而 \fn{split=16} 能提速数倍；为什么 DW-ADMM 的海量小向量操作要靠 \fn{torch.compile} 与 CUDA Graph 配合才能把单块求解从约 41 ms 压到 2.5 ms；以及异步 H2D 预取为什么同时需要 \fn{pin_memory=True}、独立 CUDA Stream 和 Event 保护。
+
+首次接触 GPU 编程时，可按顺序阅读 \ref{sec:gpu-host-device}--\ref{sec:gpu-roofline} 节（硬件结构、线程层级、内存层次、占用率与 Roofline 模型），再进入第 \ref{ch:infra} 章的 Split-N 分析；阅读 CUDA Graph 与异步预取时，可回查 \ref{sec:gpu-coalescing-fusion}--\ref{sec:gpu-graph-basics} 节。文中 RTX 4090 的规格参数取公开硬件值，用于量级估算的近似值均已注明。
+
+\section{GPU 与 CPU 的分工及其在系统中的位置}
+\label{sec:gpu-host-device}
+
+一台跑 PyTorch 训练的服务器里有两个主要的计算角色：
+\begin{itemize}
+  \item \textbf{主机（Host）}：就是 CPU（以及 CPU 直接管理的系统内存 RAM）。CPU 的核心数量少（比如几十核），但单核主频高、控制逻辑复杂、分支预测和乱序执行能力极强，很擅长“按顺序决定接下来干什么、处理复杂的 if-else 和操作系统调度”。
+  \item \textbf{设备（Device）}：就是 GPU 显卡。GPU 是一块插或焊在 PCIe 总线上的独立板卡（或集成模块），自带自己的计算核心和独立的\textbf{显存}（Video RAM，RTX 4090 是 24 GB GDDR6X）。RTX 4090 有 128 个 SM，FP32 CUDA Core 总数过万，单颗核心控制逻辑简单，但胜在数量极多，擅长“把同一件简单的算术活同时交给几千个线程一起做”。
+\end{itemize}
+
+在 Joker-v2 的日常运行中，两者的分工是：
+\begin{itemize}
+  \item CPU 负责跑 \textbf{Python 解释器和训练循环脚本}：决定下一回抽哪个块（\fn{random.choices}）、调用 PyTorch API 或 Triton launcher 把一个个 kernel 任务发射给 GPU、在 windows 之间检查 \fn{eps_cert} 决定是否继续迭代。
+  \item GPU 负责跑\textbf{矩阵乘、核函数计算、张量逐元素更新等重负载 kernel}。CPU 发射的命令和 GPU 计算的数据通过 PCIe 总线传输：把数据从 CPU 内存拷到显存叫 \textbf{H2D（Host-to-Device）拷贝}；把结果拷回 CPU 内存叫 \textbf{D2H（Device-to-Host）拷贝}；在显存内部或 GPU 板卡内搬数据叫 \textbf{D2D（Device-to-Device）拷贝}。
+\end{itemize}
+
+\begin{gpuprimer}[CPU 内存不等于 GPU 能直接随便用的内存]
+\fn{x.cuda()}（或 \fn{x.to("cuda:0")}）会在 GPU 上实际分配显存，并通过 PCIe 总线把数据从主机内存拷入显存，返回指向显存的新 Tensor。\fn{.item()}、\fn{.cpu()}、\fn{.numpy()} 则把数据经 PCIe 拷回主机内存，通常还需等待该流此前的 GPU 计算完成。PCIe 总线带宽（例如 PCIe 4.0 $\times 16$ 理论峰值约 $32\ \text{GB/s}$，实际有效带宽二十多 GB/s）相比 GPU 内部显存带宽（RTX 4090 GDDR6X 约 \textbf{1 TB/s}，即每秒 1 万亿字节）慢了一个数量级以上！这就是为什么 Joker 的数据一旦放进 GPU（in-core）就尽量留在 GPU 里反复用，只有 57 GiB 实在放不下的 out-of-core 场景才被迫走 PCIe 流式搬运。
+\end{gpuprimer}
+
+\section{SM 内部结构：CUDA Core、Tensor Core、SFU 与调度器}
+\label{sec:gpu-sm}
+
+SM（Streaming Multiprocessor，流多处理器）是 GPU 的基本计算单元。把 RTX 4090 的 128 个 SM 看成 \textbf{128 个独立车间}是准确的物理图像：每个车间配有自己的计算单元、片上存储和指令调度器，彼此独立地领取 CTA 执行。每个 SM 内部主要包括：
+
+\begin{table}[htbp]
+\centering
+\caption{SM 内部关键组成部件与在本项目中的角色}
+\label{tab:sm-parts}
+\small
+\begin{tabularx}{\linewidth}{L{3.3cm}Y}
+\toprule
+部件名称 & 是什么、干什么活、在 Joker-v2 里对应哪些代码 \\
+\midrule
+\textbf{Warp 调度器（Warp Scheduler）} & SM 里的“工头”。SM 通常每周期能向若干 warp 发射指令。它从当前驻留在这个 SM 上的所有 warp 中挑出“数据已就绪、可以执行”的 warp 来发指令——一个 warp 在等显存时立刻换另一个 warp 上，这就是硬件隐藏延迟的核心机制。 \\
+\textbf{CUDA Core（FP32 / INT32 核心）} & 处理普通标量浮点（FP32）和整数运算的 ALU/FMA 单元。RTX 4090 每个 SM 有 128 个 FP32 CUDA Core（公开规格），峰值 FP32 算力约 82.6 TFLOP/s。Triton kernel 里的 \fn{k * values} 相乘、\fn{tl.sum} 归约、\fn{maximum/minimum} 截断主要在 CUDA Core 上执行。 \\
+\textbf{Tensor Core（张量核心）} & 专门做二维小矩阵乘加（MMA，\fn{D = A @ B + C}）的硬件电路，一条指令就完成了普通 CUDA Core 几十上百条指令才能做完的矩阵小块乘加。对 BF16/FP16/TF32 输入吞吐极高（BF16 Tensor Core 峰值可达数百 TFLOP/s 量级，远超普通 FP32 CUDA Core）。Triton 的 \fn{tl.dot} 底层就是编译成调用 Tensor Core 的 MMA 指令；PyTorch 的 BF16 GEMM（如 RFF 的 \fn{psi_mm @ psi_mm.T}）也是 Tensor Core 执行的。 \\
+\textbf{SFU（Special Function Unit，特殊函数单元）} & 专门算 $\exp_2$、$\ln$、$\sqrt{}$、倒数、三角函数（$\sin, \cos$）这类超越函数和特殊函数的硬件单元。它的吞吐明显低于普通 FP32 乘加单元（通常每个 SM 每周期只能算十几个特殊函数结果，而普通 FMA 能算上百个）。所以核函数 epilogue 里的 \fn{exp2}、\fn{sqrt} 和 ArcCos 的 \fn{libdevice.acos} 并非零成本指令——ArcCos 比 RBF 慢、ArcCos-1 比 ArcCos-0 慢（第 \ref{ch:testing} 章实测表），SFU/算术开销就是重要原因之一。 \\
+\textbf{寄存器文件（Register File）} & 每个 SM 最大的一块超高速片上存储，RTX 4090 每个 SM 有 $65{,}536$ 个 32 位寄存器（公开规格）。分配给驻留在这个 SM 上的各个 warp/线程私有使用。 \\
+\textbf{Shared Memory / L1 Cache} & 一块片上高速 SRAM（在 Ada Lovelace 架构上 shared memory 和 L1 cache 共享同一块物理片上存储，可以配置划分比例）。Shared memory 可以由同一个 CTA 内的所有线程共同读写（用于线程间交换数据、拼 \fn{tl.dot} 的 tile），L1 cache 则自动缓存该 SM 最近读过的显存数据。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+注意一个常见的认知误区：\textbf{“我的 GPU 有上万个 CUDA Core，那 matrix multiplication 是不是把矩阵每个元素分给一个 CUDA Core 算？”}——并不是这么简单！GPU 执行算术时最小调度单位是 warp（32 线程齐步走指令），而 Tensor Core 的一条 MMA 指令直接以“一个 warp 共同操作一小块矩阵”的方式协作完成（Tensor Core 是 warp 级或 warp-group 级协作单元，不是每个线程各自拿一块矩阵去算）。所以用 \fn{tl.dot} 把内积块尺寸选成 16 的倍数，就是为了配合 Tensor Core 硬件指令需要的分块形状。
+
+\section{线程层级：Thread、Warp、CTA、Grid 与 Triton 程序视角}
+\label{sec:gpu-hierarchy}
+
+这是初学 GPU 编程最核心的一张“对应关系网”。我们分 CUDA C++ 的传统视角和 Triton 的现代视角对照讲。
+
+\subsection{传统 CUDA 视角：四层嵌套}
+\begin{enumerate}
+  \item \textbf{Thread（线程）}：GPU 逻辑上的最小执行单位。每个线程执行 kernel 函数代码，拥有自己的局部变量（存在寄存器里）和独立的寄存器状态。在 CUDA C++ 里线程通过内置变量 \texttt{threadIdx.\allowbreak{}x, threadIdx.\allowbreak{}y} 知道自己的编号。
+  \item \textbf{Warp（线程束）}：由 \textbf{32 个连续编号的线程}组成的一组，是 SM 硬件调度和发射指令的基本单位。一个 warp 里的 32 个线程在同一时刻执行\textbf{同一条机器指令}（各自用自己的寄存器数据），这叫 \textbf{SIMT（Single Instruction, Multiple Threads，单指令多线程）}。
+    \begin{itemize}
+      \item 推论：如果一个 warp 里前 16 个线程走 \fn{if (x > 0)} 分支、后 16 个走 \fn{else} 分支，硬件不能同时给同一个 warp 发两条不同的指令——它只能先让符合条件的线程执行分支 A（其余线程暂时屏蔽不动），再让剩余线程执行分支 B，这叫\textbf{分支发散（warp divergence）}，会把执行时间拉长。Joker 的 \fn{_fixed_pcg} 用 \fn{torch.where} 把 if-else 改成纯算术选择，从数据层面也减少了分支控制流的麻烦（虽然 \fn{torch.where} 本身是向量指令）。
+      \item 一个 warp 内部的 32 个线程有硬件原生的高效同步与归约指令（shuffle、vote 等），不需要通过显存通信。
+    \end{itemize}
+  \item \textbf{CTA（Cooperative Thread Array），也叫 Thread Block（线程块）}：一组线程（本报告的 Triton kernel 默认 \fn{num_warps=4}，所以一个 CTA 有 $4 \times 32 = 128$ 个线程）。CTA 是\textbf{硬件调度器分配给 SM 的最小工作单位}——一个 CTA 整体被放到某一个 SM 上执行，永远不会把一个 CTA 的半个 warp 拆到另一个 SM 去。同一个 CTA 的所有线程可以通过 shared memory 交换数据，并用 \fn{__syncthreads()} 做块内同步。一个 CTA 内部的 \fn{threadIdx} 从 0 排到自己块内最大编号；CTA 之间用 \fn{blockIdx.x/y/z}（块编号）区分。
+  \item \textbf{Grid（网格）}：一次 kernel launch 启动的所有 CTA 的集合。例如 grid 为 $(32, 16, 1)$ 表示三维网格里有 $32 \times 16 \times 1 = 512$ 个 CTA。硬件调度器把这些 CTA 分批派给全卡空闲的 SM：如果每个 SM 资源允许驻留 4 个 CTA，那么前一波 128 个 SM 可能直接吞下 512 个 CTA 里相当大的一部分（寄存器够的话 128 个 SM 一次就能驻留全部 512 个 CTA！）。
+\end{enumerate}
+
+\subsection{Triton 视角：为什么代码里看不到 \fn{threadIdx}？}
+打开 \src{src/kernels/triton_dot.py}，你会看到：
+\begin{lstlisting}[style=tritoncode]
+pid_r = tl.program_id(0)
+rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)   # 形状 (64,) 的向量
+dot = tl.dot(r_chunk, tl.trans(c_chunk), acc=dot) # 直接对 (64,32) 矩阵块做乘
+\end{lstlisting}
+这段代码没有遍历 128 个线程的循环，也没有出现 \fn{threadIdx.x}，但 Triton 的一个 \fn{program} 对应的是一个 CTA 整体，而非单个线程：
+
+\begin{gpuprimer}[Triton 的一个 program instance 对应一个 CTA，而不是一个 thread]
+在 Triton 里，你写的每个 kernel 函数体描述的是\textbf{一个 CTA（程序块）要干什么}。当你用 \texttt{kernel[grid](..., num\_\allowbreak{}warps=4)} 启动时：
+\begin{itemize}
+  \item 硬件为每个 grid 位置启动一个 CTA，CTA 内含 \fn{num_warps}（4）个 warp，即 128 个物理线程；
+  \item \texttt{tl.program\_\allowbreak{}id(axis)} 对应的就是 CUDA 的 \texttt{blockIdx.\allowbreak{}x / blockIdx.\allowbreak{}y / blockIdx.\allowbreak{}z}（CTA 的编号，不是线程编号！）；
+  \item 你写的张量操作（如 \texttt{rows = .\allowbreak{}.\allowbreak{}.\allowbreak{} + tl.\allowbreak{}arange(0, 64)}、\fn{tl.load}、\fn{k * values}、\fn{tl.dot}）描述的是\textbf{整块张量运算}；Triton 编译器在背后自动把这块张量运算\textbf{切分映射到这 4 个 warp、128 个物理线程上}，为每个线程分配合适的寄存器片段（fragment），并决定用 CUDA Core 向量指令还是 Tensor Core MMA 指令。
+\end{itemize}
+例如 \fn{acc} 形状是 $(64,)$，在有 128 个线程的 CTA 里，并不会只让 64 个线程一人拿一个、剩下 64 个线程干站着——编译器会按 MMA 输出布局让多个线程协作持有元素、或做跨线程归约把结果合并到写出位置。作为写 Triton 的人，你只需在“块（tile）”层面思考 shape、广播和 mask，不用操心每个线程拿哪几个元素（这正是 Triton 比 CUDA C++ 容易上手的原因），但算\textbf{寄存器总量和占用率}时必须按 \fn{n_regs}（编译后每物理线程的寄存器数）乘 CTA 总线程数来算！
+\end{gpuprimer}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[font=\footnotesize, >=Stealth,
+  box1/.style={draw=blue!55!black, fill=blue!8, rounded corners=3pt, align=center, inner sep=4pt},
+  box2/.style={draw=green!55!black, fill=green!8, rounded corners=3pt, align=center, inner sep=3pt}]
+% Left hierarchy diagram
+\node[box1, text width=6.6cm, minimum height=1.0cm] (grid) at (3.6, 5.2) {\textbf{Grid}：一次 kernel launch\\三维 \fn{(32, 16, 1)} = 512 个 CTA};
+\node[box1, text width=2.0cm, minimum height=0.85cm] (cta0) at (1.3, 3.5) {CTA 0\\(32,16)};
+\node[box1, text width=2.0cm, minimum height=0.85cm] (cta1) at (3.6, 3.5) {CTA 1\\(32,16)};
+\node[box1, text width=2.0cm, minimum height=0.85cm] (cta2) at (5.9, 3.5) {$\dots$ 其他 510 个};
+\draw[->] (grid.south) -- (cta0.north);
+\draw[->] (grid.south) -- (cta1.north);
+\draw[->] (grid.south) -- (cta2.north);
+
+\foreach \i/\lab in {0/{warp 0}, 1/{warp 1}, 2/{warp 2}, 3/{warp 3}} {
+  \node[box2, text width=1.35cm, minimum height=0.8cm] (w\i) at (0.55 + \i*1.65, 1.7) {\lab\\32 线程};
+  \draw[->] (cta0.south) to[out=-90, in=90] (w\i.north);
+}
+\node[draw, rounded corners=2pt, fill=orange!10, text width=6.4cm, minimum height=1.0cm, align=center] (th) at (3.3, 0.1) {每个 warp 32 线程 $\Rightarrow$ 一个 CTA 共 $4\times32=128$ 线程\\硬件按 warp（32 线程）为单位发射 SIMT 指令};
+
+% Right mapping table drawn with text
+\node[anchor=west, font=\small\bfseries] at (8.1, 5.3) {CUDA 概念 $\leftrightarrow$ Joker-v2 代码对照};
+\foreach \y/\a/\b in {
+  4.5/{\fn{blockIdx.x}}/{Triton \fn{tl.program_id(0)}，本例 \fn{pid_r}},
+  3.65/{\fn{blockIdx.y}}/{Triton \fn{tl.program_id(1)}，本例 \fn{pid_s}（Split-N 编号）},
+  2.8/{\fn{blockIdx.z}}/{Triton \fn{tl.program_id(2)}，本例 \fn{target}（第几列右端向量）},
+  1.95/{CTA（线程块）}/{一个 Triton program 实例；\fn{num_warps=4}},
+  1.1/{局部变量}/{\fn{acc} (64,) 或 \fn{dot} (64,64) 块张量（编译器切片）},
+  0.25/{一次 \fn{tl.dot}}/{Tensor Core MMA 块指令，算 $(64,32)\times(32,64)$}
+} {
+  \node[anchor=west] at (8.1, \y) {\a};
+  \node[anchor=west] at (10.6, \y) {\b};
+}
+\end{tikzpicture}%
+}
+\caption{线程块/CTA、warp、线程层级与 Triton 程序的对应关系}
+\label{fig:gpu-hierarchy}
+\end{figure}
+
+\subsection{CTA 如何被派到 SM 上？（回到 Split-N 的直觉）}
+现在可以把硬件调度流程完整串一遍：
+\begin{enumerate}
+  \item CPU 调用 \fn{kernel[grid]} 发射 512 个 CTA（按 CUDA 线性化顺序，\fn{pid_r}（第 0 轴）变化最快，接着是 \fn{pid_s}（第 1 轴），最后是 \fn{target}（第 2 轴））。
+  \item GPU 的全局工作分配器（GigaThread Engine / 硬件 CTA 调度器）按顺序把 CTA 派给当前还有空余资源的 SM。
+  \item 一个 CTA 能不能驻留到某个 SM 上，取决于这个 SM 还剩多少\textbf{寄存器}、\textbf{shared memory}，以及是否达到\textbf{每 SM 最大驻留 CTA 数}和\textbf{最大驻留 warp 数}限制。一旦不满足其中任何一项，CTA 就在外部排队等待，直到该 SM 上有旧 CTA 执行完退出腾出了资源。
+  \item 驻留在 SM 上的多个 CTA 之间\textbf{可以并发交错执行}（它们的 warp 混在一起由 warp 调度器挑着发射），但不同 CTA 之间\textbf{默认不能互相同步}（除非用特殊 Grid Sync 或原子操作，Joker 的 Split-N 各分片互不通信，所以完全不需要跨 CTA 同步！）。
+\end{enumerate}
+
+这也解释了为什么第 \ref{ch:infra} 章反复强调：CTA 是“不可再分”的调度单位——32 个 CTA 无论怎么调度都不可能同时占满 128 个 SM。
+
+\section{内存层次：容量、带宽与延迟的折中}
+\label{sec:gpu-memory}
+
+GPU kernel 优化的一条核心原则是：数据所在的存储层级常常比公式形式本身更决定执行速度。因为一次寄存器加法只要约 1 个时钟周期，而从显存搬一次数据可能要几百个时钟周期。下面按\textbf{离 SM 计算核心从近到远}的顺序讲存储层次（容量与带宽为 RTX 4090 公开规格或典型量级近似值，用于建立直觉）：
+
+\begin{table}[htbp]
+\centering
+\caption{GPU 内存层次对比（容量为单卡或单 SM 典型量级，延迟为近似量级而非精确基准）}
+\label{tab:memory-hierarchy}
+\small
+\begin{tabularx}{\linewidth}{L{2.6cm}L{3.2cm}L{2.6cm}Y}
+\toprule
+存储层级 & 作用范围与归属 & 容量量级（RTX 4090） & 速度、延迟特点与本项目用法 \\
+\midrule
+\textbf{寄存器（Registers）} & 每个线程私有（当前线程独占），编译器静态分配 & 每 SM 共 $65{,}536 \times 4$ B $= 256\ \text{KiB}$；全卡合计约 32 MB & 最快，通常零额外等待周期（或几个周期）。Triton 中 \fn{dot}, \fn{acc} 等块张量大部分活在寄存器里。实测 \fn{n_regs=88} 就是编译后平均每个线程分到 88 个寄存器。 \\
+\textbf{Shared Memory / L1} & Shared memory 由同一 CTA 内所有线程共享；L1 自动缓存本 SM 访存 & 每 SM 共 128 KiB 量级（与 L1 共享可配置物理 SRAM） & 片上高速访问，延迟几十个周期以内，带宽远高于 HBM。Triton 的 \fn{tl.dot} 内部常借助 shared memory 把 \fn{r_chunk} 和 \fn{c_chunk} 以 Tensor Core 需要的排布喂给 MMA。 \\
+\textbf{L2 Cache（二级缓存）} & \textbf{全卡所有 SM 共享}的片上缓存（在 GPU 芯片内） & RTX 4090 为 \textbf{72 MB}（公开规格） & 带宽远高于外部 HBM，延迟比 HBM 低数倍。Split-N 中同一分片的 32 个行块重复读同一段 6 MB 列坐标，就是靠 L2 命中避免重复从 HBM 拉数据。 \\
+\textbf{显存 HBM / GDDR6X（常称 HBM 或 DRAM）} & GPU 板卡上的独立显存颗粒，所有 SM 通过内存控制器访问 & RTX 4090 为 \textbf{24 GB}，带宽约 \textbf{1 TB/s} & 容量大但延迟高（数百周期量级），带宽约 1 TB/s。PyTorch 张量默认全存在这里。跨 SM 的全局数据（如 \fn{x_dev}、\fn{beta}、\fn{K_blk}）都存显存。 \\
+\textbf{主机内存 RAM（CPU 内存）} & CPU 与内存条，经 PCIe 总线连到 GPU & 服务器常有数百 GB（CIFAR 源矩阵约 45.8 GiB 在这） & GPU 读普通 CPU 内存需经 PCIe（有效带宽十几到三十几 GB/s，比显存慢约 20–50 倍）。只有 pinned 内存才能高效异步 DMA 到显存。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\footnotesize]
+% Pyramid-like stacked trapezoids on left (center x=4.5)
+\draw[fill=blue!45, draw=blue!70] (3.5, 4.5) -- (5.5, 4.5) -- (6.1, 3.8) -- (2.9, 3.8) -- cycle;
+\node at (4.5, 4.15) {\textbf{寄存器}};
+\draw[fill=blue!32, draw=blue!70] (2.9, 3.7) -- (6.1, 3.7) -- (6.8, 2.95) -- (2.2, 2.95) -- cycle;
+\node at (4.5, 3.325) {\textbf{Shared Mem / L1}};
+\draw[fill=blue!20, draw=blue!70] (2.2, 2.85) -- (6.8, 2.85) -- (7.5, 2.1) -- (1.5, 2.1) -- cycle;
+\node at (4.5, 2.475) {\textbf{L2 Cache（72 MB 共享）}};
+\draw[fill=blue!10, draw=blue!70] (1.5, 2.0) -- (7.5, 2.0) -- (8.3, 1.25) -- (0.7, 1.25) -- cycle;
+\node at (4.5, 1.625) {\textbf{HBM/GDDR6X 显存（24 GB）}};
+\draw[fill=gray!15, draw=gray!60] (0.7, 1.15) -- (8.3, 1.15) -- (9.1, 0.4) -- (-0.1, 0.4) -- cycle;
+\node at (4.5, 0.775) {\textbf{主机 CPU 内存（PCIe 连接，数十 GB）}};
+
+% Right annotations with arrows pointing to layers (non overlapping)
+\draw[-{Stealth}, gray!70] (5.8, 4.15) -- (9.7, 4.15);
+\node[anchor=west] at (9.85, 4.15) {延迟最低（周期级）/ 容量最小 / 带宽最高};
+\draw[-{Stealth}, gray!70] (6.8, 3.325) -- (9.7, 3.325);
+\node[anchor=west] at (9.85, 3.325) {CTA 内共享 / 每 SM 百 KiB 量级};
+\draw[-{Stealth}, gray!70] (7.5, 2.475) -- (9.7, 2.475);
+\node[anchor=west] at (9.85, 2.475) {跨 SM 复用数据靠它（Split-N 的 L2 局部性）};
+\draw[-{Stealth}, gray!70] (8.3, 1.625) -- (9.7, 1.625);
+\node[anchor=west] at (9.85, 1.625) {PyTorch Tensor 默认所在地（约 1 TB/s）};
+\draw[-{Stealth}, gray!70] (9.1, 0.775) -- (9.7, 0.775);
+\node[anchor=west] at (9.85, 0.775) {out-of-core 数据源（H2D 需过 PCIe）};
+\end{tikzpicture}
+\caption{GPU 存储层次金字塔（越往上越快越小）}
+\label{fig:gpu-pyramid}
+\end{figure}
+
+\subsection{两个与寄存器直接相关的编译指标：\fn{n_regs} 和 \fn{n_spills}}
+在 \fn{bench_kernels.py} 里你会看到每次编译后记录了 \fn{n_regs} 和 \fn{n_spills} 两个值：
+\begin{itemize}
+  \item \fn{n_regs}：编译器为 kernel 里每个线程分配的\textbf{寄存器个数}（比如 RBF BF16 kernel 的 88）。它是按“每个线程”计的，不是每个 CTA！所以一个 4 warp（128 线程）的 CTA 总共需要约 $88 \times 128 = 11{,}264$ 个寄存器。
+  \item \fn{n_spills}：\textbf{寄存器溢出次数（spill）}。当 kernel 同时存活的变量超出每线程寄存器预算时，编译器把一部分变量放入名为“local memory”的存储——名字含 local，物理上却位于 \textbf{HBM 显存}（仅地址按线程私有编址）。一旦出现 \fn{n_spills > 0}，这些变量的读写就变成显存访问，延迟大幅上升。本项目 Flash 正式 kernel 的 \fn{n_spills} 均为 \textbf{0}。第 \ref{ch:infra} 章的 Hoist \fn{r} 反例进一步说明：即便同为 0 spill，\fn{n_regs} 从 88 增至 128 也会压缩每 SM 驻留 CTA 数和编译器调度空间，使性能下降。
+\end{itemize}
+
+\section{占用率（Occupancy）的定义与计算}
+\label{sec:gpu-occupancy}
+
+\subsection{定义与硬件上限}
+\textbf{占用率（Occupancy）}的官方定义很简单：某一个 SM 上\textbf{当前驻留的 warp 总数}除以该 GPU 硬件允许的一个 SM \textbf{最大驻留 warp 数}。对 Ada Lovelace 架构（RTX 4090），每个 SM 最大驻留 warp 数是 \textbf{64 个 warp}（即 $64 \times 32 = 2048$ 个线程），最大驻留 CTA 数是 32 个（软件/编译器还可能有更低限制）。所以理论最大占用率是 $64/64 = 100\%$。
+
+为什么占用率重要？因为显存加载一次数据要几百个时钟周期，一个 warp 的指令依赖链（比如必须先加载完 \fn{c_chunk} 才能做 \fn{tl.dot}）也会等待。如果这个 SM 上只驻留了 4 个 warp（占用率 4/64 = 6.25\%），一旦这 4 个 warp 都在等数据，SM 的算术单元就闲下来了；如果驻留了 16–24 个 warp，调度器就更容易在这些 warp 之间来回切换，用别的 warp 的计算把等待时间填满（延迟隐藏）。
+
+\subsection{按寄存器预算计算本项目的驻留 CTA 上限}
+给一个 CTA 分配驻留时，硬件要同时满足好几条资源上限（取所有限制的最小值）：寄存器、shared memory、每 SM 最大 warp 数、每 SM 最大 CTA 数。我们用第 \ref{ch:infra} 章真实数据算一遍寄存器这条限制：
+
+已知 RBF BF16 kernel：\fn{n_regs = 88}（每线程 88 个寄存器），\fn{num_warps = 4}（每 CTA 128 线程，4 个 warp），RTX 4090 每 SM 有 $65{,}536$ 个 32 位寄存器。
+
+注意：硬件给 warp 分配寄存器时不是按“1 个寄存器”为最小粒度零碎分配的，而是按一定的\textbf{寄存器分配粒度}向上取整（NVIDIA 架构通常以每 warp 若干寄存器块为单位对齐分配；本估算忽略对齐开销给出理论下界，足以看清趋势）。理论值：
+\[
+\begin{aligned}
+  \text{每 CTA 寄存器数} &\approx 88 \times 128 = 11{,}264,\\[2pt]
+  \text{每 SM 驻留 CTA 数上限（仅计寄存器）} &= \left\lfloor \frac{65{,}536}{11{,}264} \right\rfloor = \lfloor 5.81 \rfloor = 5\ \text{个}.
+\end{aligned}
+\]
+这 5 个 CTA 对应的 warp 数是 $5 \times 4 = 20$ 个 warp（占 64 warp 上限的 $31.25\%$）；若再受 shared memory 或最大 CTA 数等其他限制，实际驻留可能略低。
+
+\textbf{需要区分的两个口径}：
+\begin{itemize}
+  \item \textbf{理论占用上限}（理论 occupancy）：由编译产物（\fn{n_regs} 等）决定，告诉你“一个 SM 最多能同时塞几个 CTA”。例如上面算出最多约 5 个 CTA/SM。
+  \item \textbf{实际达到的占用率}（achieved occupancy）：还取决于\textbf{你发射的 grid 里到底有没有足够多的 CTA 可以派给它}！
+\end{itemize}
+用 \fn{split=1} 和 \fn{split=16} 对比这一点最清楚：
+\begin{itemize}
+  \item 当 \fn{split=1} 时，全卡总共只有 \textbf{32 个 CTA}。就算每个 SM 理论上能驻留 5 个 CTA，32 个 CTA 分下去也只能覆盖 32 个 SM（每个 SM 1 个 CTA、4 个 warp，单 SM 占用率 $4/64 = 6.25\%$），剩下 96 个 SM 驻留 warp 数为 \textbf{0}。整卡平均驻留 CTA 数只有 $32/128 = 0.25$ 个/SM——理论上限是 5 又有什么用？巧妇难为无米之炊！
+  \item 当 \fn{split=16} 时，全卡有 \textbf{512 个 CTA}，平均每个 SM 分到约 $512/128 = 4$ 个 CTA（在单 SM 理论驻留上限 5 以内，而且整卡基本能同时驻留绝大部分 CTA，不用排长队），换算成平均驻留 warp 数约为 $4 \times 4 = 16$ 个 warp/SM（占用率约 $16/64 = 25\%$）。驻留 warp 数从平均 1 个变成了 16 个，整整翻了 16 倍！
+\end{itemize}
+这就是为什么 Occupancy 章节一定要和 Grid/CTA 数量一起读：\textbf{既要“每个 SM 装得下几个”，也要“全卡发出的 CTA 够不够分到每个 SM”}。而增大 \fn{split} 就是专门解决“CTA 不够分”的，同时它不会改变 \fn{n_regs}（除非代码逻辑改变），所以不需要担心增大 \fn{split} 本身会让单 CTA 寄存器变多——它只会改变 \fn{partial} 缓冲大小和每 CTA 循环迭代次数。
+
+\section{算术强度、Roofline 模型与四种瓶颈类型}
+\label{sec:gpu-roofline}
+
+当一段 GPU 程序跑得慢时，瓶颈到底是“算得太慢”、“搬数据太慢”，还是“根本没人干活”？工程上有一套简洁的分类法。
+
+\subsection{算术强度（Arithmetic Intensity）与 Roofline 图}
+\begin{itemize}
+  \item 一段计算的\textbf{算术强度}定义为：做的浮点运算总次数（FLOP）除以从外部显存（HBM/DRAM）读写的字节总数（Bytes），单位是 \fn{FLOP/Byte}（简称 AI）。
+    \begin{itemize}
+      \item 向量加 $C = A + B$（长度为 $N$）：做 $N$ 次加法，但要读 $A$（$4N$ 字节）、读 $B$（$4N$ 字节）、写 $C$（$4N$ 字节）共 $12N$ 字节（假设不被缓存复用），算术强度只有 $1/12 \approx 0.083\ \text{FLOP/Byte}$——非常低！
+      \item 矩阵乘向量 $y = K v$（$b \times N$ 矩阵乘 $N \times 1$）：做约 $2 b N$ 次乘加，但要读 $b \times N$ 的矩阵元素（$4 b N$ 字节），算术强度约为 $2 b N / (4 b N) = 0.5\ \text{FLOP/Byte}$（如果一次读完不复用）——同样极低！这就是第 \ref{ch:original} 章说 GEMV（matvec）天生访存受限、 Tensor Core 算力再强也使不上的根本原因。
+      \item 大方阵乘 $C = A B$（$n \times n$ 乘 $n \times n$）：做约 $2n^3$ 次乘加，若分块良好每次从显存只读 $O(n^2)$ 数据，算术强度可达 $O(n)$ 量级（几十到几百 FLOP/Byte）——算术强度很高！
+    \end{itemize}
+  \item 硬件有一个大致的“分水岭比值”：\textbf{峰值算力（FLOP/s）除以峰值显存带宽（Byte/s）}。RTX 4090 的 BF16 Tensor Core 峰值算力是数百 TFLOP/s 量级（若按约 330 TFLOP/s 密集算力估算）、显存带宽约 $1\ \text{TB/s}$（即 $1000\ \text{GB/s}$），比值约为 $300+\ \text{FLOP/Byte}$。当 kernel 的算术强度低于约 300 FLOP/Byte 时，从 HBM 喂入数据的速度跟不上 Tensor Core 的消耗速度，实际吞吐会明显低于峰值算力。
+\end{itemize}
+
+Roofline 模型把这件事画成一张对数坐标图（横轴是算术强度，纵轴是能达到的性能 FLOP/s）：
+\begin{itemize}
+  \item 左边（算术强度低处）：性能被一条斜线封顶，斜线公式为 $\text{可达性能} = \text{显存带宽} \times \text{算术强度}$——叫\textbf{带宽屋顶（memory roof）}。斜线越陡说明带宽越高；算术强度翻倍，性能就翻倍，直到撞到右上方平的那条\textbf{算力屋顶（compute roof）}（$\text{可达性能} = \text{峰值算力}$）。
+  \item 两条屋顶相交处叫\textbf{脊点（ridge point）}，对应硬件分水岭算术强度。点在斜线段上的程序是 \textbf{memory-bandwidth bound（显存带宽受限）}；点在水平线段上的程序是 \textbf{compute-bound（计算受限）}。
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\footnotesize, >=Stealth]
+\draw[->, thick] (0,0) -- (12.5,0);
+\draw[->, thick] (0,0) -- (0,6.6);
+\node[anchor=north east] at (12.5, -0.85) {\small 算术强度 AI（FLOP/Byte，对数轴）};
+\node[anchor=south west] at (-0.4, 6.6) {\small 性能（TFLOP/s，对数轴）};
+
+\draw[very thick, blue!60!black] (0.5,0.45) -- (7.0,4.8);
+\draw[very thick, red!65!black] (7.0,4.8) -- (12.0,4.8);
+
+\draw[dashed, gray] (7.0,0) -- (7.0,4.8);
+\node[anchor=north] at (7.0, -0.15) {脊点};
+
+\node[color=blue!60!black, anchor=west] at (0.3, 4.9) {\textbf{带宽屋顶}（斜线）：性能 $=$ 带宽 $\times$ AI};
+\draw[->, thin, color=blue!60!black] (2.6, 4.55) -- (3.1, 2.35);
+
+\node[color=red!65!black, anchor=west] at (7.6, 5.6) {\textbf{算力屋顶}（水平线）：峰值算力上限};
+\draw[->, thin, color=red!65!black] (9.0, 5.35) -- (9.0, 4.95);
+
+\fill[green!50!black] (2.0, 1.35) circle (3pt);
+\node[anchor=north west, color=green!45!black] at (2.2, 0.95) {典型 GEMV（AI 低，带宽受限）};
+
+\fill[orange!80!black] (4.5, 2.95) circle (3pt);
+\node[anchor=north west] at (4.7, 2.5) {融合核 matvec 算子};
+
+\fill[purple!70!black] (9.5, 4.8) circle (3pt);
+\node[anchor=north west, color=purple!70!black] at (9.4, 4.45) {大稠密 GEMM（接近算力顶）};
+\end{tikzpicture}
+\caption{Roofline 模型示意图（对数坐标下的示意曲线，非精确刻度）}
+\label{fig:roofline}
+\end{figure}
+
+\subsection{四种瓶颈类型在 Joker 中的实例}
+经典 Roofline 只分“带宽受限”和“算力受限”两种，在深度学习工程中还有两种同样常见、且本书多次遇到的瓶颈：
+\begin{enumerate}
+  \item \textbf{Memory-bandwidth bound（显存带宽受限）}：计算量相对数据搬运量太小（如纯向量加、未融合的小矩阵乘向量、未融合 PCG 向量链）。治理方法：\textbf{融合（fusion）和不物化中间矩阵}——让中间数据留在寄存器/L2/shared memory 里，减少 HBM 字节流量。Joker 的 Triton 算子把 $K_{\text{inner}}$ 和 \fn{k*v} 融进一个 kernel，就是把带宽屋顶下的时间砍掉。
+  \item \textbf{Compute-bound（算力受限）}：算术强度很高，算力单元接近满负荷（如大矩阵 SGEMM）。Joker 的 CIFAR FP32 主投影 SGEMM（单步约 25 ms、占 GPU kernel 时间 62\%）就是这种——所以报告实测单次 SGEMM 已跑到接近硬件 FP32 高效区间，想再快只能换更高精度的 Tensor Core 格式（但要解决精度问题）或减少计算本身。
+  \item \textbf{Latency-bound / Occupancy-starved（延迟受限 / 并行度不足）}：数学上算力和带宽都没跑满，纯粹因为\textbf{任务块太少（CTA 不够分）、或者单个 CTA 串行依赖链太长}，SM 大量空闲或在等数据。Joker 的 \fn{split=1} cross kernel 就是这个病——用 \textbf{Split-N} 把 CTA 数从 32 增到 512 治好。
+  \item \textbf{Launch-bound / Sync-bound（启动受限 / 同步受限）}：瓶颈根本不在 GPU 计算，而在 CPU 发射 kernel 的速度（Python 循环、PyTorch dispatcher、每次十几微秒的 launch 开销）或 CPU--GPU 来回同步（\fn{.item()}、\fn{bool(tensor)}）。PCG 里一个 2048 维向量 kernel 执行才 $1.38\ \mu\text{s}$，CPU 发射一个却要十几微秒——CPU 发得手忙脚乱，GPU 吃两口停一下。对应的处理方法是\textbf{固定步数消除分支同步、\fn{torch.compile} 融合减少 kernel 数、CUDA Graph 一次提交整个 window 的序列}。
+\end{enumerate}
+
+\section{内存访问模式、合并访问与 Kernel Fusion 原理}
+\label{sec:gpu-coalescing-fusion}
+
+\subsection{合并访问（Coalescing）：为什么 \fn{d_pad} 和行连续很重要？}
+GPU 访问显存不是“一个字节一个字节”取的，而是按\textbf{缓存线（cache line，常见为 32 字节或 128 字节扇区）}整块搬运。当同一个 warp 的 32 个线程在同一条访存指令里读取\textbf{相邻连续地址}时，硬件能把这 32 个请求合并成尽量少的几次宽内存事务，全部缓存线字节都被用上——这叫\textbf{合并访问（memory coalescing）}。如果 32 个线程各自去读相隔很远的随机地址，32 次读就要触发 32 次独立缓存线传输，有效带宽可能掉到峰值的零头。
+
+在 \src{flash.py} 中，\fn{x_dev} 是按 \fn{(N, d_pad)} 行主序（row-major，一行内特征连续）零填充分配的：第 $i$ 行第 $k$ 列的地址是 \fn{i * d_pad + k}。Triton kernel 加载 \fn{r_chunk} 时形状是 $(64, 32)$，编译器把连续 32 个特征列分给相邻的线程/线程组去读，行内 32 个连续元素正好是 $32 \times 2 = 64$ 字节（BF16）的连续缓存线区域，非常规整；而 \fn{d_pad} 取 32 的倍数（96 是 32 的倍数，即 $96 \times 2 = 192$ 字节对齐）也保证了相邻两行的起始地址按 32 元素对齐，不会错开半条缓存线造成额外的非对齐事务。这就是 host 端预先 pad 到 \fn{d_pad} 的底层硬件收益（除了省去 kernel 内 \fn{ds} mask 之外）。
+
+\subsection{算子融合（Kernel Fusion）：把中间结果留在片上}
+想象算三个连着的向量操作：\fn{z = r * inv_diag}、\texttt{s = (r * z).sum(dim=0)}、\fn{beta = rz_new / rz}。如果每个操作都是独立 PyTorch kernel：
+\begin{enumerate}
+  \item kernel 1 读 \fn{r} 和 \fn{inv_diag}（各从 HBM 读一遍），把 \fn{z} 写回 HBM；
+  \item kernel 2 又从 HBM 读 \fn{r} 和 \fn{z}，把结果写回 HBM；
+  \item kernel 3 又读回 \fn{rz} 等再算……
+\end{enumerate}
+每一个小 kernel 都要把中间结果在 HBM 里写一遍、读一遍！这叫\textbf{访存放大（memory traffic amplification）}。算子融合就是把这些小操作拼进\textbf{同一个 kernel} 里，前一步算出来的 \fn{z} 直接留在当前线程/warp 的寄存器里给下一步用，只有最后真正需要保留的结果才写回 HBM。
+
+Joker-v2 把融合用在了两个不同层次：
+\begin{itemize}
+  \item \textbf{手写 Triton kernel 融合}（\texttt{\_\allowbreak{}flash\_\allowbreak{}dot\_\allowbreak{}matvec\_\allowbreak{}kernel}）：把内积 \fn{tl.dot}、非线性核函数 \fn{exp2/acos}、对角特判、乘向量归约 \fn{tl.sum} 融合在一个 kernel 里，让 $64 \times 64$ 的核矩阵块从头到尾不碰 HBM；
+  \item \textbf{编译器自动融合}（\texttt{torch.compile(\_\allowbreak{}fixed\_\allowbreak{}pcg)}）：把 PCG 循环展开后的一串 PyTorch 向量算子自动融合成 Triton kernel（内部中间量驻留寄存器），大 GEMM 留给 cuBLAS。
+\end{itemize}
+对比第 \ref{ch:testing} 章 CIFAR RFF 的 profiling 结果：\fn{rff.py} 里的 \texttt{add\_\allowbreak{}(bias).cos\_\allowbreak{}().mul\_\allowbreak{}(scale)} 还是未融合的 PyTorch eager 链（所以 nsys 里出现了 6,462 次 elementwise kernel），说明它仍是未来可用手写融合再压一块耗时的地方。
+
+\section{Stream、Event、异步执行与同步阻塞}
+\label{sec:gpu-streams}
+
+\fn{prefetch.py} 能把 H2D 传输藏进计算时间，依赖本节的三条硬件机制：流的顺序执行、跨流事件同步，以及 pinned 内存上的 DMA 传输。
+
+\subsection{CUDA Stream（流）：一条按顺序执行的任务队列}
+CUDA Stream（流）就是 GPU 上一条独立的任务队列：CPU 往队列里提交任务后立即返回，GPU 按流上的顺序依次执行：
+\begin{itemize}
+  \item \textbf{流内严格按序（in-order）}：你往同一条 stream 里依次提交了 kernel A、kernel B、kernel C，GPU 保证 A 执行完了才执行 B，B 完了才执行 C，绝不乱序。因此如果同一块 GPU 张量先被一个 kernel 写、再被同流另一个 kernel 读，你不需要手动加锁同步——它们在同一条流里天然按顺序执行！
+  \item \textbf{不同流之间可并发（concurrent across streams）}：如果拷贝任务 H2D 放在流 1（\fn{copy_stream}），矩阵计算放在流 2（\fn{compute_stream}），GPU 硬件（DMA 拷贝引擎和 SM 计算单元是两套独立的硬件！）可以让流 1 的 DMA 搬运和流 2 的矩阵 kernel \textbf{同时物理执行}。
+  \item \textbf{发射是异步的}：CPU 执行 \texttt{some\_\allowbreak{}kernel[grid](...)} 或 \texttt{tensor.copy\_\allowbreak{}(..., non\_\allowbreak{}blocking=True)} 时，只是把任务挂到对应流的队尾就返回 Python 代码（通常耗时几十微秒），不会等 GPU 真正干完。你可以连续发 100 个 kernel 到流里，此时 GPU 可能才刚开始执行第 3 个。
+\end{itemize}
+PyTorch 默认把操作提交到当前的隐式默认流（current stream）。\src{prefetch.py} 则显式创建独立的非默认拷贝流 \texttt{torch.cuda.Stream()} 负责 H2D，并用显式 Event 指定它与计算流之间的依赖关系，避免默认流隐式同步语义带来的干扰。
+
+\subsection{CUDA Event（事件）：流时间线上的同步标记}
+不同流上的任务默认互不等待。要让流 B 的 kernel 等流 A 的 H2D 完成后再执行，需要在流 A 上记录一个 \textbf{Event}，再让流 B 等待它。
+
+Event 是流时间线上的一个完成标记，其四种常用操作的阻塞语义截然不同：
+\begin{table}[htbp]
+\centering
+\caption{四种 CUDA Event 操作的精确语义（以 \src{prefetch.py} 用法为例）}
+\label{tab:event-ops}
+\small
+\begin{tabularx}{\linewidth}{L{4.6cm}Y}
+\toprule
+代码操作 & 谁在工作、等谁、执不阻塞 CPU？ \\
+\midrule
+\texttt{event.record(stream)} & 往指定 stream 的队列末尾插入一个标记“流执行到这里时，把 event 标记为完成（若开 timing 则记录时间戳）”。\textbf{不阻塞 CPU}，立即返回。 \\
+\texttt{streamB.wait\_\allowbreak{}event(event)} & 往 \textbf{streamB} 的队列里插入一个 GPU 端依赖节点：“streamB 执行到这一步时，在 GPU 上等 \fn{event} 完成，完成前 streamB 后面的 kernel 不许开工”。\textbf{只让 GPU 的流 B 等，CPU 插完标记继续发后面的任务}！预取的 \fn{acquire} 和 \fn{activate} 用的都是它。 \\
+\fn{event.query()} & CPU 端\textbf{非阻塞}查询：立刻返回 \fn{True}（event 已完成）或 \fn{False}（还没完成），不阻塞调用方。预取的 \fn{_reclaim} 用它检查 \fn{host} 槽位能不能回收。 \\
+\texttt{event.synchronize()} 或 \texttt{torch.\allowbreak{}cuda.\allowbreak{}synchronize()} & \textbf{CPU 阻塞等待}：CPU 站在原地一直等到该 event 完成（或全设备所有流所有任务完成）才往下走。预取的 \texttt{\_\allowbreak{}reclaim(block=True)} 只在实在没有空闲槽位时才用它；而 \texttt{torch.cuda.synchronize()} 排空整台 GPU，对流水线的打断最强。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{gpuprimer}[\fn{wait_event} 与 \fn{bool(tensor)}、\fn{.item()} 的本质差别]
+\begin{itemize}
+  \item 执行 \texttt{compute\_\allowbreak{}stream.wait\_\allowbreak{}event(h2d\_\allowbreak{}done)} 时，CPU 只往流里插入一条等待指令便立即返回，继续把后续 kernel 排入队列，GPU 队列保持充盈。
+  \item 执行 \texttt{if bool(converged\_tensor): ...} 时，Python 必须拿到 GPU 计算出的布尔值才能选择分支，只能阻塞等待 compute stream 完成此前所有任务再把值拷回 CPU；若每步 CG 都用 \fn{bool()} 检查，就会反复把 GPU 队列排空。
+  \item 同一条 stream 上的张量操作天然按顺序执行，无需手动 \fn{synchronize()}。Joker 外层去掉每步 4 次 \fn{_sync()} 后仍保持正确（单测已验证），依据的正是这一顺序保证。
+\end{itemize}
+\end{gpuprimer}
+
+\subsection{页锁定内存（Pinned Memory）与 DMA 引擎}
+最后一环是为什么 \fn{pin_memory=True} 这么关键。CPU 内存里的普通数据页（pageable）对 GPU 的 DMA 引擎来说有个障碍：操作系统随时可能把这些页换出到硬盘或者把页框挪到别的物理地址，而 GPU DMA 传输一旦开始需要源物理地址在传输期间固定不变。因此从普通 pageable 内存做拷贝时，驱动软件必须先找一块临时 pinned 中转区拷一遍再发给 GPU，导致“异步”承诺失效、CPU 被拖住。
+
+Pinned memory 指向操作系统申请并锁定物理页框的内存，传输期间物理地址固定，GPU DMA 引擎可直接从 RAM 读入显存而无需 CPU 逐字节搬运。\src{prefetch.py} 将 \fn{host} 缓冲设为 \fn{pin_memory=True}、H2D 拷贝设为 \fn{non_blocking=True} 并使用独立 \fn{copy_stream}，三者同时满足时，DMA 在 PCIe 上传输数据、SM 在 GPU 上做矩阵计算、CPU 准备后续块这三件事才能并发推进。
+
+\section{浮点精度基础：BF16 与 TF32 的位宽与误差}
+\label{sec:gpu-precision}
+
+正文涉及的 FP64、FP32、TF32、BF16、FP16 都遵循二进制浮点表示：由符号位 $s$、指数位 $E$ 与尾数位 $M$ 拼成，数值形式为
+\[
+  (-1)^s \times M_{\text{有效}} \times 2^{e}.
+\]
+你可以把指数位理解成“这个数量级有多大（科学计数法里的 $10^{?}$）”，把尾数位理解成“有效数字能精确写到小数点后第几位”。
+
+\begin{table}[htbp]
+\centering
+\caption{常见浮点格式位宽与数值特性（符号 1 位不计入下表）}
+\label{tab:float-formats}
+\small
+\begin{tabularx}{\linewidth}{L{2.6cm}L{1.9cm}L{1.9cm}Y L{1.9cm}Y}
+\toprule
+格式 & 指数位（bit） & 尾数位（bit） & 十进制有效数字（约） & 动态范围（最大约） & 在本项目中的用途 \\
+\midrule
+FP64（双精度） & 11 & 52（+1 隐含位） & 15–16 位 & $\sim 10^{308}$ & FP64 参考 golden、理论验证 \fn{--dtype float64} \\
+FP32（单精度） & 8 & 23（+1 隐含位） & 7 位左右 & $\sim 10^{38}$ & 模型主状态 \fn{alpha/beta/theta}、Gram、\fn{K_BB}、严格投影 \\
+TF32（TensorFloat-32） & 8（与 FP32 同） & 10（+1 隐含位） & 约 3.3 位 & $\sim 10^{38}$（同 FP32） & FP32 存储的 \texttt{tl.dot(allow\_\allowbreak{}tf32=True)} 或 RBF RFF 投影 \\
+BF16（BFloat16） & 8（与 FP32 同） & 7（+1 隐含位） & 约 2.4 位（相对误差 $\sim 0.4\%$） & $\sim 10^{38}$（同 FP32） & Flash \fn{x_dev} 坐标、RFF \fn{psi_cache}、Gram/cache GEMM \\
+FP16（Half） & 5 & 10（+1 隐含位） & 约 3.3 位 & $\sim 65504$（范围小！） & 可选 \texttt{--storage-dtype fp16}（未做溢出保护，无单测） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+从表里能直接推出三个对理解本项目至关重要的结论：
+
+\begin{enumerate}
+  \item \textbf{BF16 保留指数位、压缩尾数位}：BF16 与 FP32 一样有 8 位指数，只把尾数减到 7 位，因此动态范围与 FP32 相当（最大约 $3.4 \times 10^{38}$），不会像 FP16（最大 65504）那样在数千量级的数上就溢出为 \fn{inf}；代价是相对舍入误差约 $0.4\%$。对核方法与神经网络的中间输入而言，这点末位误差可接受——Joker 因此用 BF16 存坐标 \fn{x_dev} 和 $\cos$ 后的有界特征，在显存减半的同时进入 Tensor Core，主状态仍保持 FP32。
+  \item \textbf{TF32 与 FP32 存储的关系}：TF32 不是一种存储在内存里的独立张量 dtype——PyTorch 里没有 \fn{torch.tf32} 这个 dtype！\texttt{--storage-dtype tf32} 在代码里映射到的是 \fn{torch.float32}（内存里每个元素仍然占 4 字节，是完整 FP32 数字），只是在执行 Tensor Core 矩阵乘时，硬件把 FP32 尾数截断到 10 位按 TF32 精度算乘加。这就是为什么 \src{flash.py} 中 \fn{storage} 映射表把 \fn{"tf32"} 和 \fn{"fp32"} 都映射成 \fn{torch.float32}，两者差别只看 \fn{allow_tf32} 开关，而且 TF32 模式下坐标内存读写字节数和 FP32 一样多（不会省显存！）。
+  \item \textbf{为什么同样的相对误差，在“大相位”和“小特征”上后果截然不同？} 回顾第 \ref{ch:infra} 章那个例子：TF32 相对舍入精度是 $2^{-11} \approx 4.9 \times 10^{-4}$。
+    \begin{itemize}
+      \item 若数值本身 $x \approx 1$：相对误差 $4.9\times 10^{-4}$ 对应的\textbf{绝对误差}仅约 $0.0005$；
+      \item 若数值是相位 $\phi \approx 84{,}716$：同样的相对误差对应\textbf{绝对误差}约 $84{,}716 \times 4.9\times 10^{-4} \approx \mathbf{41}$ 弧度。而 $\cos(\phi + \Delta\phi)$ 取决于绝对相位差 $\Delta\phi$：当 $\Delta\phi$ 超过 $2\pi \approx 6.28$ 弧度时，输出已经偏离一整圈以上。对周期函数而言，决定误差的是弧度偏移量，不是相对误差百分比。
+    \end{itemize}
+    数值精度的选择原则可以概括为：\textbf{舍入误差以相对量给出，乘上输入幅度才得到绝对误差；当后接 $\cos$ 等对绝对偏移敏感的函数时，大绝对值输入必须保留足够尾数（FP32），而小幅度有界量可用 BF16}。
+\end{enumerate}
+
+\section{CUDA Graph 与 \fn{torch.compile} 的底层原理补充}
+\label{sec:gpu-graph-basics}
+
+本节说明第 \ref{ch:infra} 章使用的 \fn{torch.compile} 与 CUDA Graph 在软件栈中各自作用于哪一层。
+
+\subsection{CUDA Graph：指令序列的录制与整图回放}
+普通模式下，CPU 每执行一行 Python 张量语句都要发起一次 CUDA Runtime API 调用（如 \fn{cudaLaunchKernel}），经过 PyTorch 张量检查与内存管理、驱动层命令包组装与 ring buffer 写入，单次提交在 CPU 端耗时数微秒到十几微秒。若一次块求解要发射约 2000 个小 kernel，而每个 kernel 在 GPU 上只执行 $1.4\ \mu\text{s}$，GPU 就会反复空等 CPU 发令。
+
+CUDA Graph 把提交方式从逐次发射改为先录制、后整图回放：
+\begin{itemize}
+  \item \textbf{录制（capture）}：在专用捕获流上运行一遍目标代码（Joker 中为 \fn{body()}，即 4 个 ADMM sweep），驱动记录所有 kernel 的参数（显存地址指针、常数、网格尺寸）与依赖关系，形成有向无环图（DAG）。Joker 相邻 sweep 间存在严格的数据依赖（依赖上一轮的 \fn{X, Z, R}），图内节点近似一条顺序链，但提交单位变成整张图；
+  \item \textbf{回放（replay）}：CPU 只调用一次 \fn{cudaGraphLaunch}（PyTorch 中为 \texttt{self.graph.replay()}），把整张图一次性交给 GPU 前端调度器执行。CPU 发令从上千次 API 调用降为一次（nsys 实测 25 步共 47 次 \fn{cudaGraphLaunch}，CPU API 累计 $1.67\ \text{ms}$，平均每次约 $35\ \mu\text{s}$）；
+  \item \textbf{约束}：图内固化了指针与参数，外部新数据必须原位 \fn{copy_} 进固定地址，图内也不能依赖运行时数值走 Python 分支。这直接决定了 \fn{_fixed_pcg} 必须采用固定步数，且停机判断必须放在图外。
+\end{itemize}
+
+\subsection{\fn{torch.compile}：Dynamo 与 Inductor 两步走}
+\fn{torch.compile(fn)} 在第一次用新 shape 调用 \fn{fn} 时分两步工作：
+\begin{enumerate}
+  \item \textbf{Dynamo（前端图捕获器）}：拦截 Python 字节码执行，把 \fn{fn} 中的 PyTorch 张量操作追踪成 FX Graph（中间表示图）。Python 常量循环（如 \fn{range(cg_steps)}）被直接展开；不支持的动态控制流会产生 graph break，若指定 \fn{fullgraph=True} 则直接报错。
+  \item \textbf{Inductor（后端编译器与代码生成器）}：对 FX Graph 做死代码消除、公共子表达式消除与算子融合（将多个逐元素算子合并成一个循环 kernel），再生成 \textbf{Triton} 代码并 JIT 编译为机器码；大矩阵乘则保留对 cuBLAS 的外部调用（\fn{extern_call}）。
+\end{enumerate}
+
+在 \src{joker-v2} 中，两者分工清晰：Inductor 先把 PCG 的逐元素与归约操作融合成少量 Triton kernel，CUDA Graph 再把这些已融合的 Triton kernel 连同 cuBLAS GEMM 录成一张图。回放时，逐 kernel 发射开销与未融合中间向量的 HBM 往返同时被消去——这就是表 \ref{tab:dwadmm-decomp} 中从 Eager 的 $41.4\sim43.3$ ms 压到 $2.50$ ms、实现约 17 倍纯工程提速的技术链条。

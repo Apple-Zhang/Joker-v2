@@ -1,0 +1,109 @@
+\documentclass[UTF8,fontset=none,11pt,openany,a4paper]{ctexrep}
+\input{preamble}
+
+\begin{document}
+
+% ==================== 封面 ====================
+\begin{titlepage}
+\begin{center}
+\vspace*{3.0cm}
+{\Huge\bfseries Joker-v2 技术报告\par}
+\vspace{0.8cm}
+{\LARGE 模型、算法、GPU 系统设计与模块实现\par}
+\vspace{3.2cm}
+
+\begin{tcolorbox}[enhanced,width=0.86\textwidth,colback=blue!3,colframe=blue!40!black,arc=3pt]
+\small
+\vspace{2pt}
+Joker-v2 在单张消费级 GPU 上用对偶块坐标下降训练大规模核模型。本报告从块子问题的结构出发，追踪一次外层迭代在数据预取、核算子、损失元数据、DW-ADMM 求解与状态更新之间的流动，说明 Triton 融合算子、Split-N、CUDA Graph 与异步预取各自消除的瓶颈，并逐模块对照源码实现与实测证据。
+\vspace{2pt}
+\end{tcolorbox}
+
+\vfill
+\begin{tabular}{rl}
+\toprule
+代码基线 & \src{joker-v2}，commit \fn{d8fecfd}\\
+对照实现 & \src{joker-paper}（ICML 2025 官方代码）\\
+测量平台 & NVIDIA GeForce RTX 4090（128 SMs，24 GB GDDR6X）\\
+软件环境 & PyTorch 2.12.1+cu126，Triton 3.7.0，Python $\ge 3.10$\\
+报告日期 & 2026 年 12 月\\
+\bottomrule
+\end{tabular}
+\vspace{1.2cm}
+\end{center}
+\end{titlepage}
+
+\pagenumbering{Roman}
+\chapter*{前言}
+\addcontentsline{toc}{chapter}{前言}
+
+核方法用一个正定核函数 $k(\xv_i, \xv_j)$ 把非线性结构编码进 $N \times N$ 核矩阵，模型的容量随样本数增长，代价是存储与求解开销随 $N^2$ 乃至 $N^3$ 膨胀。Joker（\cite{zhang2025joker}）用对偶块坐标下降绕开全矩阵分解：每一步固定其余样本的对偶系数，只解一个宽度 $b$ 的盒约束子问题。算法上的降维并不自动带来单卡速度。当外层循环要跑 $10{,}000$ 步、块宽 $b=2048$、样本数 $N$ 达到数十万乃至数百万时，决定总耗时的是每一步的数据移动量、GPU 线程块的并行规模、内层迭代的 kernel 发射次数，以及 CPU 与 GPU 之间的同步频率。
+
+\src{joker-v2} 是这套算法的单 GPU PyTorch 实现。它在同一套外层框架下提供精确核模型 \fn{Joker} 与随机特征近似模型 \fn{InexactJoker}，支持 MSE、Huber、平方铰链、Logistic 与 $\varepsilon$-不敏感五种损失，并为核矩阵向量积提供手写 Triton、KeOps 和 PyTorch dense 三种后端，为块内子问题提供 Cholesky、图化 DW-ADMM 与 eager 回退三条求解路径。当数据集本身超出 24 GB 显存时，异步分块预取把计算与 PCIe 传输重叠起来。
+
+全书的论证沿一条因果链展开：\textbf{可观测的慢点 $\to$ 产生慢点的系统约束 $\to$ 消除约束的机制 $\to$ 代码与实测验证}。
+\begin{itemize}
+  \item 第 \ref{ch:background} 章给出模型目标、两条特征路线和外层块子问题；第 \ref{ch:original} 章梳理 \src{joker-paper} 的 DBCD-TR 执行流程，定位其在 GPU 上物化交叉矩阵、GEMV 访存、重复 RFF 投影与同步停顿的来源。
+  \item 第 \ref{ch:infra} 章是设计原理的核心：把一次外层迭代拆成块核矩阵 $\Kmat_{BB}$、块外交叉常数项、内层子问题求解、全局状态更新四段，逐一解释 $\beta=\Kmat\alpha$ 增量不变量、Triton 片上融合与 Split-N、二次化路由与图化 DW-ADMM、单遍 Chunked RFF、双缓冲异步预取为什么能加速，以及每种机制的适用边界。
+  \item 第 \ref{ch:joker-core}--\ref{ch:task-cli} 章落到每个源文件。章序跟随精确核主链的一次迭代流向：外层调度 \src{joker.py}（第 \ref{ch:joker-core} 章）$\to$ 数据分块与预取 \src{src/data/}（第 \ref{ch:data-prefetch} 章）$\to$ 核基类与 KeOps（第 \ref{ch:kernel-base} 章）$\to$ Triton 与 Flash 后端（第 \ref{ch:triton-flash} 章）$\to$ 损失模块（第 \ref{ch:criterion} 章）$\to$ 优化器与 DW-ADMM（第 \ref{ch:optimizer} 章）；随后第 \ref{ch:rff-fastfood} 章展开 RFF 与 Fastfood 近似分支，第 \ref{ch:task-cli} 章收拢数据集、CLI 与实验入口。
+  \item 第 \ref{ch:testing} 章用单元测试、FP64 精度对照、消融实验和 Nsight Systems 指标检验上述机制的实际贡献。附录 A 讲清理解正文所需的 GPU 硬件与编译概念，附录 B、C 提供公式对照、复现命令与源码行号索引。
+\end{itemize}
+
+正文中首次出现的硬件概念都配有简要定义；SM、CTA、warp、寄存器占用、算术强度、Stream/Event 等概念的系统解释集中在附录 A，可按需查阅。除特别前缀外，\src{src/...} 路径均指 \src{joker-v2/src/...}，源码行号对应 commit \fn{d8fecfd}。性能数字取自 \src{reports/} 下对应配置已落盘的 JSON、报告与日志，测试收集数由 \fn{pytest --collect-only} 核对。
+
+\begin{caveatbox}[贯穿全书的五个命名冲突]
+代码中有五处同名或近名变量承担不同角色。先认清它们的形状与所在模块，后面的公式和代码就不会串线。
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{L{3.7cm}L{3.7cm}Y}
+\toprule
+名称 & 所在位置 & 含义与形状 \\
+\midrule
+\fn{self.beta} & 基类 \fn{Joker} & 形状 $(N, m)$ 的 FP32 张量，缓存全局矩阵向量积 $\bv \approx \Kmat\av$，用增量 $\Kmat_{:,B}\dv\alpha_B$ 维护（\src{src/joker.py:95,335-350}）。 \\
+\fn{self.beta} & \fn{InexactJoker} & 形状 $(M, m)$ 的特征空间权重 $\thv_{\text{feat}} = \Psimat^\top\av$；构造器在 \src{src/joker.py:489-491} 将基类的 $(N,m)$ \fn{beta} 重新赋值为 $(M,m)$ 全零张量。 \\
+\fn{alpha}（参数名） & \texttt{SuperADMMConfig.alpha}、CLI \fn{--alpha} & 默认值 $8.0$，是 ADMM 动态惩罚系数 $\rho$ 的\textbf{增长因子}，与模型对偶变量 $\av$ 无关。 \\
+\fn{Y} 与 \fn{Ydual} & QP 求解器 & \fn{Y} 是二次规划 $\frac12 x^\top Q x - Y^\top x$ 中的线性项常数；\fn{Ydual} 是未缩放的拉格朗日乘子（对偶上升变量）。 \\
+\fn{Y}（第一维） & \texttt{src/optim/superadmm\_\allowbreak{}qp.py} & QP 变量 $x$ 的形状为 $(n, m)$：$n$ 是块内样本数（主块 $b=2048$），$m$ 是目标列数（单任务 $m=1$，CIFAR-5M OvR 下 $m=10$）。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\end{caveatbox}
+
+\section*{三组贯穿算例}
+
+全书在核算张量形状、显存字节和并行块数量时反复代入三组真实配置：
+\begin{enumerate}
+  \item \textbf{核微基准配置}（\src{benchmarks/bench_kernels.py} 默认参数）：$N = 510{,}000$，$d = 90$，优化块大小 $b = 2048$，目标列数 $m = 1$。对应 \fn{d_pad}$=96$、\fn{D_CHUNKS}$=3$、cross 方向 \fn{split}$=16$。
+  \item \textbf{MSD 精确核端到端配置}（\src{reports/FINAL_REPORT.md}）：训练集 $N = 463{,}715$、$d = 90$，测试集 $51{,}630$；RBF 核 $\gamma \approx 0.0054764$，$b = 2048$，外层 $10{,}000$ 步，损失为 MSE（KRR）或 Huber（$\delta=1.5$）。
+  \item \textbf{CIFAR-5M out-of-core RFF 配置}（\src{reports/CIFAR5M_REPORT.md}）：训练集 $N_{\text{train}} = 4{,}001{,}792$、$d = 3072$（$32\times 32\times 3$ 像素展平），测试集 $N_{\text{test}} = 1{,}000{,}448$；Laplace 核 + RFF $M = 100{,}000$，one-vs-rest 10 类使 $m = 10$；$b = 2048$、\fn{eval_blksz}$=4096$、\fn{m_chunk}$=16384$（共 7 个 m-chunk：6 个宽 16384，最后一个宽 $1696$）。
+\end{enumerate}
+
+\tableofcontents
+\listoffigures
+\listoftables
+
+\cleardoublepage
+\pagenumbering{arabic}
+
+% ==================== 正文 ====================
+\input{chapters/ch01_background}
+\input{chapters/ch02_original_algo}
+\input{chapters/ch03_infra_design}
+\input{chapters/ch04_joker_core}
+\input{chapters/ch05_data_prefetch}
+\input{chapters/ch06_kernel_base}
+\input{chapters/ch07_triton_flash}
+\input{chapters/ch08_criterion}
+\input{chapters/ch09_optimizer}
+\input{chapters/ch10_rff_fastfood}
+\input{chapters/ch11_task_cli}
+\input{chapters/ch12_testing_benchmarks}
+
+% ==================== 附录 ====================
+\appendix
+\input{appendix/appA_gpu_basics}
+\input{appendix/appB_code_math_cheatsheet}
+\input{appendix/appC_reference}
+
+\end{document}

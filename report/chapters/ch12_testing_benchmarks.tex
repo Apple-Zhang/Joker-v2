@@ -1,0 +1,427 @@
+\chapter{测试体系、基准脚本与实测性能剖析}
+\label{ch:testing}
+
+第 \ref{ch:infra} 章把 Infra 的加速归结为若干可分离的机制，本章检验这些机制在数值上是否正确、在实测中各自贡献多少。内容依次对应正确性契约（\src{tests/}）、测量口径（\src{benchmarks/}）和性能与精度证据（\src{reports/} 落盘数据）。
+
+本章性能数字取自 \src{reports/} 下已落盘的 JSON、验收报告（\src{FINAL_REPORT.md}、\src{CIFAR5M_REPORT.md}）与 \fn{.log} 文件，表格数值经脚本逐项读取 JSON 原值核对；测试项总数由 \texttt{pytest --collect-only -q} 在 HEAD（\fn{d8fecfd}）下收集确认为 \textbf{80 项}。引用数据的 GPU 测量平台均为 NVIDIA GeForce RTX 4090（128 SMs，24 GB），PyTorch 2.12.1+cu126，Triton 3.7.0。
+
+\section{自动化测试套件（\fn{tests/}，当前 80 项测试）}
+
+\subsection{规模演进与各文件测试数}
+关于“多少项测试通过”在仓库三份文档里写了三个数字，它们对应不同历史 commit 阶段，不是互相矛盾：
+\begin{itemize}
+  \item \texttt{FINAL\_REPORT.md}（验收 commit \fn{c840135} 时期）：\textbf{62 passed}；
+  \item \texttt{reports/CIFAR5M\_\allowbreak{}REPORT.md}（commit \fn{6a15379} 时期）：\textbf{77 passed}；
+  \item 当前 HEAD（\fn{d8fecfd}，\src{README.md:207}）：\textbf{80 passed}。用 \texttt{pytest --collect-only -q} 在当前工作树实测收集到的项数恰为 80，按文件分布如下表（参数化函数的一个组合计为一项 pytest item）。
+\end{itemize}
+
+\begin{table}[htbp]
+\centering
+\caption{\src{tests/} 各文件收集到的测试项数（\fn{pytest --collect-only} 实测，合计 80 项）}
+\label{tab:test-counts}
+\small
+\begin{tabularx}{\linewidth}{L{4.5cm}r Y}
+\toprule
+测试文件 & 测试项数 & 主要覆盖内容 \\
+\midrule
+\texttt{test\_\allowbreak{}kernels\_\allowbreak{}reference.py} & 8 & 6 组稠密核公式 FP64 对照 + ArcCos 零范数/边界 + KeOps（Student/Matern32）对照 \\
+\texttt{test\_flash.py} & 21 & 5 核 $\times$ 3 精度配置的 Flash matvec 对照（15 项）+ 5 核块方向/对角测试（5 项）+ 精度切换缓冲共享（1 项） \\
+\texttt{test\_msd\_flash.py} & 6 & 真实 MSD 切片 5 核 BF16 matvec 对 FP64（5 项）+ Matern TF32 与 Laplace KeOps（1 项） \\
+\texttt{test\_superadmm\_v2.py} & 12 & PCG \texttt{check\_every}、证书显式公式、盒可行性参考、Huber/L2-SVC 严格盒、尾块 Cholesky、Graph vs Eager（m=1,10）、1000 次回放显存稳定、病态矩阵 R 界、编译 PCG 一致、非整窗保护 \\
+\texttt{test\_\allowbreak{}outer\_\allowbreak{}optimizer.py} & 10 & RHS 消重恒等式、dense Gram 与 hessian 传入、KRR Cholesky、精确模型 \fn{beta} 与 Log 初始化、RFF/Fastfood smoke（2 项）、Flash KRR 外层、SVR KKT 回退、旧位置参数兼容与 trust-region 参数不转发 \\
+\texttt{test\_criterion.py} & 2 & 二次对偶元数据（\texttt{hess/mu\_low/box\_kind}）与 \fn{Huber} 工厂参数回退 \\
+\texttt{test\_\allowbreak{}rff\_\allowbreak{}streaming.py} & 5 & Chunked RFF Gram/cross/theta 更新对 FP64 golden（4 种核精度组合）+ 缓存容量关闭回退（1 项） \\
+\texttt{test\_fastfood.py} & 2 & \texttt{\_fwht\_torch} 对照 SciPy Hadamard 矩阵 + 输出形状/确定性 \\
+\texttt{test\_prefetch.py} & 8 & async/sync 切片与索引一致性（2 项）、非法请求拒绝（1 项）、out-of-core 与 incore 逐位一致（2 项）、auto incore 阈值、$m=10$ 非整窗 Graph 与盒可行、流式验证留 CPU \\
+\texttt{test\_cifar\_data.py} & 1 & monkeypatch 伪造 5 片 NPZ 验证分片拼接、标准化、OvR 标签形状与 \texttt{prep\_timing} 键 \\
+\texttt{test\_cli.py} & 5 & 默认优化配置、显式 FP64 兼容参数、\fn{--arc-order}、out-of-core/RFF 参数进 \texttt{model\_kwargs}、隐藏 trust-region 参数不进 \texttt{model\_kwargs} \\
+\midrule
+\textbf{合计} & \textbf{80} & \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{代表性测试的验证手法与严格程度}
+GPU 算子的正确性测试不能只停在 \fn{shape} 和 \fn{isfinite} 上。下面几类代表性测试展示了如何用独立参考实现、状态不变量和统计性质约束数值行为：
+
+\begin{itemize}
+  \item \textbf{用 FP64 高精度参考解作 Golden，并用非整除尺寸测 mask}（\texttt{test\_flash.py:13-38}）：
+    测试特意选 \texttt{n=137, rows=67, d=90} 这种不整除 64 也不整除 32 的尺寸——\fn{rows=67} 对应 2 个行块，第 2 个行块只有 3 个有效行（其余 61 行靠 \texttt{row\_mask} 屏蔽），列数 137 对应 3 个列块，最后一块只有 9 个有效列（测 \texttt{col\_mask} 和 \fn{other=0.0} 是否正确）；同时故意把 \fn{x[0] = 0}、\fn{z[0] = 0} 置成零向量测 ArcCos 零范数保护；\fn{v} 取 \fn{(n, 3)} 测多目标 \fn{target} 轴。用 5 个核乘上 3 组精度 \texttt{(BF16, rtol=0.\allowbreak{}04), (FP32+TF32, rtol=0.\allowbreak{}004), (FP32 strict, rtol=2e-6)} 共 15 项，计算相对 L2 误差 \texttt{\text\{norm\}(actual - golden) / \text\{norm\}(golden)} 严格小于 \fn{rtol} 且全部有限。
+  \item \textbf{用单位矩阵当右端向量一次测出整块核矩阵}（\texttt{test\_flash.py:41-67}）：
+    \texttt{block\_cross} 本身是 matvec，怎么一次测出整个 $b \times N$ 核矩阵块对不对？测试令 \texttt{n\_target = n = 256} 并传 \texttt{values = torch.eye(n)}！因为 $K \cdot I = K$，多目标输出第 \fn{j} 列恰好就是核矩阵的第 \fn{j} 列——一次调用同时测出了 \fn{target} 轴上 256 个 CTA 的结果和整块交叉核矩阵的数值（再与 FP64 golden 比 \fn{rtol=atol=2e-5}）。然后 \texttt{dense\_block} 与 golden 比 \fn{rtol=atol=2e-6}。
+  \item \textbf{端到端逐位一致性验证预取零污染}（\texttt{test\_\allowbreak{}prefetch.py:64-84}）：
+    同一份小合成数据跑 \fn{incore=True} 和 \fn{incore=False}（分别测 async 和 sync 两种模式），相同 seed 训练 5 步后断言 \fn{alpha}、\fn{beta}（$\thv$）、\fn{predict} 全部 \fn{rtol=0, atol=0}（严格相等，一个浮点位都不差）且 \texttt{eval\_primal\_dual()} 返回浮点精确相等！这直接证明了异步预取和后台 staging 没有改变样本内容、没有改变随机块抽样顺序、也没有引入数值精度差异。测试还检查了 worker 线程退出后 \texttt{not worker.is\_\allowbreak{}alive()}（\fn{close} 清理有效性）和连续块/索引混合请求下的逐元素零损坏（500 步 async、20 步 sync，含尺寸 37 的非满块和随机排列下标）。
+  \item \textbf{显存泄漏压力测试}（\texttt{test\_\allowbreak{}superadmm\_\allowbreak{}v2.py:129-143}）：
+    对编译 PCG 的 \fn{GraphedDWADMM} 先跑 10 次 warmup 稳定分配器，记录 \texttt{memory\_allocated()} 和 \texttt{memory\_reserved()}，再连续调用 \fn{solve} \textbf{1000 次}，要求 allocated 增量 $\le 1024$ 字节、reserved 增量 $\le 1\ \text{MiB}$。这验证了 CUDA Graph 回放循环中 Python 临时对象释放和图私有内存池不随迭代次数无界增长（图中每次 \fn{solve} 都有图外 eager 证书计算，如果没有正确复用静态缓冲或缓存了计算图就会在这里暴露）。
+  \item \textbf{独立物理参考对照求解质量}（\texttt{test\_\allowbreak{}superadmm\_\allowbreak{}v2.py:59-77}）：
+    不信任证书本身自说自话，而是用一条独立的经典算法——5000 次投影梯度下降（步长取 $1/\lambda_{\max}(Q)$）——作为参考最优解，断言 \texttt{eps\_cert} 路径返回的 \texttt{best\_f} 不比参考目标差 \fn{2e-5} 以上，且盒违反严格为 \fn{0.0}。
+  \item \textbf{跳过（skip）条件}：CUDA 相关测试都带 \texttt{@pytest.mark.skipif(not torch.cuda.is\_\allowbreak{}available(), ...)}，在没有 GPU 的机器上会自动跳过而不是失败；\texttt{test\_msd\_flash.py} 还会检查 MSD 数据文件是否存在，不存在则 \texttt{pytest.\allowbreak{}skip("MSD data unavailable")}。因此纯 CPU 环境只能跑到其中一部分测试。
+
+\end{itemize}
+
+\subsection{当前测试套件未直接覆盖的路径}
+当前 80 项测试没有直接断言覆盖以下代码路径：
+\begin{enumerate}
+  \item \textbf{FP16 存储精度无单测}：\texttt{test\_flash.py:14} 的 storage 参数只有 \fn{torch.bfloat16} 和 \fn{torch.float32}；FP16（\texttt{--storage-dtype fp16}）只出现在早期微基准 JSON（\texttt{kernel\_rbf\_fp16.json}）中，且 FP16 动态范围比 BF16 窄、代码没有额外 FP16 溢出保护，生产默认 BF16 是更稳妥的选择。
+  \item \textbf{\texttt{block\_update} 的非零起始偏移未单独测对角对齐}：\texttt{test\_\allowbreak{}flash\_\allowbreak{}kernel\_\allowbreak{}entries\_\allowbreak{}and\_\allowbreak{}block\_\allowbreak{}directions} 里对 \texttt{block\_update} 只调了 \texttt{block\_\allowbreak{}update(0, b, delta)}（起点 \fn{start=0}），对 \texttt{block\_cross} 同样从 0 开始。虽然 Triton kernel 里专门实现了 \texttt{c\_index\_offset} / \texttt{r\_index\_offset} 全局下标判断，但 \fn{start > 0}（比如第 5 个块的对角线落在块中间）的对角覆写正确性没有被单测显式断言（不过外层 \texttt{\_fit\_one\_block} 在真实训练中随机抽非零 \fn{start} 的块跑了上万步且结果正常）。
+  \item \textbf{\texttt{bf16\_fp32}（切到 strict FP32）的完整 \fn{fit} 85\% 切换逻辑未单测}：\texttt{test\_\allowbreak{}precision\_\allowbreak{}switch\_\allowbreak{}reuses\_\allowbreak{}training\_\allowbreak{}data} 测的是手动调 \texttt{switch\_\allowbreak{}precision(torch.float32, allow\_\allowbreak{}tf32=True)}（即 \texttt{bf16\_tf32} 路径），没有测 \texttt{allow\_tf32=False} 分支或 \fn{Joker.fit} 第 8500 步自动触发逻辑（\texttt{bf16\_tf32} 端到端由消融 JSON 覆盖）。
+  \item \texttt{test\_\allowbreak{}student\_\allowbreak{}keops\_\allowbreak{}matches\_\allowbreak{}dense\_\allowbreak{}and\_\allowbreak{}stays\_\allowbreak{}fused} \textbf{名字与断言内容不完全相符}：函数名里有 \texttt{stays\_fused}，但实际代码（\texttt{tests/test\_\allowbreak{}kernels\_\allowbreak{}reference.py:69-78}）只直接调了 \texttt{\_keops\_vec\_impl} 与稠密 \fn{kernel(x, x) @ v} 比对数值（而且循环里同时测了 \fn{student} 和 \fn{matern32}），\textbf{并没有用 profiler 断言融合后只有 1 个 kernel、也没有测自动分派入口 \texttt{kernel\_matvec}}。
+  \item 其余未覆盖项：\texttt{KeLinear/KePoly/KeSigmoid} 的数值公式不在参考对照测试中；\texttt{--kernel-backend flash} 在不支持核上抛 \fn{ValueError} 的分支无专门单测；\texttt{solve\_\allowbreak{}cholesky\_\allowbreak{}box\_\allowbreak{}qp} 在 \texttt{collect\_stats=True} 下的 \texttt{r\_dual} 未初始化变量缺陷（见 \ref{ch:optimizer} 章）无单测；\fn{cyclic} 模式下 \fn{shuffle} 的实际效果无单测；Fastfood 只测了形状与确定性，未验证核近似误差（只作为 smoke 测试）。
+\end{enumerate}
+
+\section{\fn{benchmarks/} 七个脚本的实现与测量口径}
+理解测量代码比背下延迟数字更重要——口径不同，数字就没有可比性。下面逐个脚本说明它测了什么、怎么计时、有哪些容易误读的地方。
+
+\subsection{\texttt{bench\_kernels.py}（114 行）——精确核 cross 微基准}
+\begin{itemize}
+  \item 目的：对比 Flash/Triton 的 \texttt{block\_\allowbreak{}cross(0, b, alpha)} 与 KeOps（或 dense 参考）计算交叉核 matvec 的速度。
+  \item 默认参数：\fn{--n 510000}, \fn{--d 90}, \fn{--b 2048}, \fn{--dtype bf16}, \fn{--warps 4}, \fn{--stages 2}, \fn{--iters 20}。固定 \texttt{torch.manual\_\allowbreak{}seed(42)}，在 \fn{cuda:0} 上生成 FP32 标准正态的 \fn{x}（$(N, d)$）和 \fn{alpha}（$(N, 1)$）。默认 \fn{gamma = 1 / (2*d)}——当 $d=90$ 时为 \texttt{1/180 = 0.005555...}，\textbf{注意这与正式 MSD 训练的 \texttt{gamma = 0.\allowbreak{}0054763979.\allowbreak{}.\allowbreak{}.\allowbreak{}}（由真实数据 \fn{pdist} 估计）略有差别}。
+  \item 计时函数 \texttt{measure(fn, warmup, iters)}（第 16--33 行）：先跑 \fn{warmup} 次（Flash 为 3，KeOps 为 2）并 \texttt{torch.\allowbreak{}cuda.\allowbreak{}synchronize()} 确保 JIT 编译全部完成；然后预创建 20 对 CUDA events（\texttt{enable\_timing=True}），在一个 Python 循环里连续执行 \texttt{start.\allowbreak{}record(); fn(); end.\allowbreak{}record()} \textbf{中途不做 synchronize}，全部入队后最后统一同步一次，收集 \texttt{start.elapsed\_\allowbreak{}time(end)} 算 median/min/max。
+  \item 这种“连续入队、最后同步”的测法会把 CPU 发射 kernel 的时间藏在 GPU 队列执行后面（只要 GPU 队列不空，测出的 \texttt{median\_ms} 更接近纯 GPU 执行时间，而不是每次端到端墙钟往返时间）——与 \texttt{bench\_dwadmm.py} 每次同步的计时口径不同！
+  \item 返回字段里还额外记录了 \texttt{wall\_with\_compile\_s}：在 \fn{measure} 调用前后用 \texttt{time.perf\_counter()} 计墙钟（包含 warmup 里的首次 JIT 编译），Flash 的该值在 $1.67\sim2.50$ 秒量级，KeOps 在 $2.75\sim4.26$ 秒量级——这代表“冷启动含编译开销”，和中位稳态延迟是两码事。
+  \item 峰值显存：在调用前调了 \texttt{torch.cuda.reset\_\allowbreak{}peak\_\allowbreak{}memory\_\allowbreak{}stats()}，\textbf{但 reset 只清零峰值标记、不会把当前已经驻留的显存清零}！所以 \texttt{peak\_allocated\_bytes}（Flash 测得 $288{,}730{,}112$ B $\approx 275.35$ MiB）包含了 reset 前就已驻留的原始 \fn{x}（183.6 MB）、\texttt{x\_fp32} 副本（183.6 MB 中的分配复用）、\texttt{x\_dev}（BF16 约 97.9 MB）等，不是“单次调用新增了 275 MiB”。
+  \item \textbf{KeOps 对照项的输入精度细节}：\fn{--keops} 分支里第 75 行调用 \texttt{reference.kernel\_\allowbreak{}matvec(x[:args.b], x, alpha)} 用的是始终为 \textbf{FP32} 的 \fn{x} 和 \fn{alpha}——即使命令行 \fn{--dtype} 默认写着 \fn{"bf16"}，\fn{--keops} 分支里的 \fn{args.dtype} 根本没用来转 \fn{x}！所以 \texttt{kernel\_\allowbreak{}rbf\_\allowbreak{}keops.json} 的 \fn{config.dtype} 字段虽然记录为 \fn{"bf16"}，实际测量的是 \textbf{KeOps FP32}（README 标注“KeOps FP32”是准确的）。另外对 \fn{--kernel arccos} 时 \fn{--keops} 分支输出的键名会变成 \texttt{reference\_dense}（因为 ArcCos 走稠密回退）。
+\end{itemize}
+
+\subsection{\texttt{bench\_dwadmm.py}（122 行）——DW-ADMM 求解器微基准}
+\begin{itemize}
+  \item 生成问题 \texttt{make\_\allowbreak{}qp(b, m, lam=2.0**-7)}（第 20--31 行）：固定 \texttt{manual\_seed(0)}，随机点 \fn{x}（$(b, 90)$ FP32），RBF 核矩阵 \texttt{K = exp(-cdist(x,x)² / 180)}，随机 $\pm 1$ 标签 \fn{labels}，盒约束取单边 $[0, \text{cap}]$ 或 $[-\text{cap}, 0]$（其中 \fn{cap = 1/lam = 128}，L2-SVC 风格盒），线性项 \texttt{Y = labels + 0.5*randn}，初值 \fn{X0 = 0}，\fn{hessian} 全为 \fn{lam}（$0.0078125$），\texttt{mu\_low = lam}。
+  \item 参考解（第 82--89 行）：先用 \texttt{solve\_\allowbreak{}cholesky\_\allowbreak{}box\_\allowbreak{}qp} 以 \texttt{max\_\allowbreak{}iter=100, window=4, eps\_\allowbreak{}target=1e-6, use\_\allowbreak{}graph=False} 高精度求出 \texttt{f\_ref}（所以每个配置跑前会先做一次高精度参考求解，不计入后面计时）。\texttt{true\_\allowbreak{}eps = max\_\allowbreak{}j ((best\_\allowbreak{}f\_\allowbreak{}j - f\_\allowbreak{}ref\_\allowbreak{}j) / max(f0\_\allowbreak{}j - f\_\allowbreak{}ref\_\allowbreak{}j, 1e-12))} 衡量相对真实最优解还差初始可降空间的百分之几。
+  \item 计时方式（第 34--49 行）：与 \texttt{bench\_kernels.py} \textbf{不同}——每次迭代先 \texttt{torch.\allowbreak{}cuda.\allowbreak{}synchronize()}，再用 \texttt{time.perf\_counter()} 包住 \fn{fn()}，再 \texttt{torch.\allowbreak{}cuda.\allowbreak{}synchronize()} 后算墙钟差（毫秒）。warmup 2 次（eager）或 3 次（graph），默认 iters=15 取 median。因此这里的延迟包含 CPU 同步和 Python 调用开销，是更贴近真实外层单步体验的墙钟延迟。
+  \item 对比对象：默认测试两组：\texttt{superadmm\_\allowbreak{}box\_\allowbreak{}qp(..., config=eager\_\allowbreak{}cfg(use\_\allowbreak{}graph=False, max\_\allowbreak{}iter=60))}（eager 固定步 PCG）和新建一次 \texttt{GraphedDWADMM(..., compile\_\allowbreak{}pcg=args.compile\_\allowbreak{}pcg)} 后调 \fn{graph.solve}。注意 \fn{GraphedDWADMM} 的构造（含捕获图）被单独放在 \texttt{capture\_\allowbreak{}start ... capture\_\allowbreak{}s} 计时里（不放进 \fn{measure} 里重复捕获！），只测捕获完成后的 \fn{solve} 调用耗时——\fn{--compile-pcg} 默认在 CLI 是 \fn{False}（action=\texttt{"store\_true"}），所以正式编译版微基准命令显式加了 \fn{--compile-pcg}。
+  \item 输出字段含 \texttt{qdiag\_mean}（第 94 行 \texttt{torch.\allowbreak{}diagonal(Q).\allowbreak{}mean()}，其中 \fn{Q = K + lam*I}，用来验证对角均值是 1.0078125）。
+\end{itemize}
+
+\subsection{\texttt{check\_kernels\_accuracy.py}（81 行）与 \texttt{check\_rff\_accuracy.py}（111 行）}
+\begin{itemize}
+  \item \texttt{check\_\allowbreak{}kernels\_\allowbreak{}accuracy.py}：验证 Flash 在 BF16、TF32、strict FP32 三种配置下的数值精度。数据两种模式：默认合成 \texttt{torch.\allowbreak{}randn(N=512, d=90)}（seed 42）；传 \fn{--msd} 时从 \texttt{msd\_train.npz} 读真实数据、用全集均值/标准差标准化后取前 \fn{n} 行（\texttt{reports/msd\_\allowbreak{}kernel\_\allowbreak{}accuracy.json} 就是加 \fn{--msd} 生成的）。只取前 \fn{rows=64} 行作为查询，\fn{values} 形状 $(N, 3)$（seed 43）。Golden 用 FP64 稠密参考核乘 FP64 向量。Laplace 只测 KeOps FP32；其余 5 种（rbf, matern, student, arccos0, arccos1）测 Flash 的 3 种精度，且调用的是通用接口 \texttt{backend.kernel\_\allowbreak{}matvec(x, x\_\allowbreak{}all, values)}（\texttt{n\_target=3}），不是 \texttt{block\_cross}。记录 \texttt{rel\_l2}、\texttt{max\_abs}、\fn{finite}。
+  \item \texttt{check\_\allowbreak{}rff\_\allowbreak{}accuracy.py}：专门验证 CIFAR 尺度下 Chunked RFF 的投影精度。加载真实 \fn{Cifar5M} 取前 2048 行（默认 \texttt{--rows 2048, --n-features 100000, --m-chunk 16384, --n-target 10}，\fn{gamma} 由前 10000 个样本估计）。先用 FP64 计算完整 m-chunk 的 \fn{psi} 特征作 golden（分块用 \texttt{addmm\_} 累加 \texttt{expected\_\allowbreak{}gram/cross/update} 到 FP64 矩阵里，避免一次建完整 $(2048, 100000)$ FP64 矩阵，同时记录 \texttt{phase\_abs\_max} 相位最大绝对值！），然后分别测试 \fn{fp32} 与 \fn{tf32} 投影精度，比较 \texttt{gram/cross/theta\_\allowbreak{}update/last\_\allowbreak{}chunk\_\allowbreak{}cos} 的相对 L2 误差，门槛 \texttt{passes\_1e-3} 只看前 3 项的最大值是否 $< 10^{-3}$。
+\end{itemize}
+
+\subsection{\texttt{profile\_outer.py}（120 行）与 \texttt{profile\_rff.py}（226 行）——稳态分解计时器}
+这两个脚本的结构很相似，都是“不用完整跑 10,000 步训练，而是给训练模型手动设置 \texttt{\_component\_timers} 和初始平均状态，跑 warmup + 测量窗口，收集分段 CUDA event 耗时”：
+\begin{itemize}
+  \item \texttt{profile\_outer.py}：构造 MSD 上的 \fn{Joker}（默认 \texttt{criterion=huber, delta=0.5（命令行默认，正式验收用 --delta 1.5 传参）, cg\_\allowbreak{}steps=8 默认（正式用 --cg-steps 10）}，\texttt{verbose\_freq=0}），手动设 \texttt{model.avg\_\allowbreak{}alpha/avg\_\allowbreak{}beta}，定义局部 \fn{step(e)} 调 \texttt{\_fit\_one\_block} 并在 \fn{e >= 5} 后做滑动平均（注意脚本里 warmup 后的平均起点写死为 5 而不是 \texttt{max\_iter//2}——这是为了模拟后半程平均状态下的每步行为）。跑 \fn{--warmup 10} 步后同步，给 \texttt{model.\_\allowbreak{}component\_\allowbreak{}timers} 赋四个键的空列表。
+  \item \fn{--mode torch}（默认）：包在 \texttt{torch.\allowbreak{}profiler.\allowbreak{}profile(activities=[CPU, CUDA])} 里跑 \fn{--steps 25} 步并同步计时（可选 \fn{--trace} 导出 Chrome trace JSON），同时用分段 CUDA event 算每段 \texttt{gpu\_mean\_ms / median} 和占比。
+  \item \fn{--mode nsys}：不启用 torch profiler（避免两套 profiler 重叠），只用 \texttt{torch.cuda.nvtx.range\_\allowbreak{}push("STEADY\_\allowbreak{}STATE\_\allowbreak{}25")} 包裹 25 步并在结束时 \texttt{nvtx.range\_pop()}——之后配合 Nsight Systems CLI（\fn{nsys profile ...}）抓取整个进程，再在 \fn{.nsys-rep} 导出的 \fn{.sqlite} 里用 \texttt{analyze\_nsys.py} 提取这个名为 \texttt{STEADY\_STATE\_25} 的 NVTX 区间内的纯净 GPU 活动统计！
+  \item \texttt{profile\_rff.py}：针对 CIFAR-5M out-of-core 对比 \fn{sync} 与 \fn{async}。构造 \texttt{InexactJoker(..., incore=False, prefetch\_\allowbreak{}mode=mode, ...)}，并手动创建 \texttt{AsyncBlockPrefetcher(X, args.\allowbreak{}blksz, "cuda:0", mode=mode, profile=True)} 赋给 \texttt{model.\_\allowbreak{}train\_\allowbreak{}prefetcher}（强制开启 \fn{profile=True} 才能拿到 H2D 计时事件）。跑 warmup（默认 10）与测量步（默认 25），推入 NVTX 区间名 \texttt{CIFAR\_RFF\_SYNC\_25} 或 \texttt{CIFAR\_RFF\_ASYNC\_25}（对应前面 nsys JSON 里的区间名！），统计四段组件耗时、\texttt{h2d\_wait\_mean\_ms}、\texttt{h2d\_copy\_mean\_ms}、\texttt{cpu\_staging\_stall\_s} 等。若加 \fn{--measure-eval}，在 async 模式还会额外做一次完整的全测试集 \fn{model.predict} 和全训练集 \texttt{model.eval\_\allowbreak{}primal\_\allowbreak{}dual} 计时（前面 \texttt{prediction\_\allowbreak{}s=16.87s, primal\_\allowbreak{}dual\_\allowbreak{}s=67.66s} 就是它测出来的）。若加 \fn{--torch-profile} 则同时挂 torch profiler 并导出 Chrome trace。
+  \item \textbf{为什么 CIFAR 报告里强调“两个独立进程分别采集 nsys 和 torch profiler”？}（\texttt{reports/CIFAR5M\_\allowbreak{}REPORT.md:77-92}）：当在同一进程里同时挂 \fn{torch.profiler}（底层用 CUPTI 订阅 CUDA 活动）和外部 \fn{nsys} 采样器时，两者会发生 \textbf{CUPTI 多订阅者冲突}，导致 nsys 导出失败或数据残缺。因此正式验收拆成两个独立 Python 进程分别采集，保证每组 profile 数据干净可靠。
+\end{itemize}
+
+\subsection{\texttt{analyze\_nsys.py}（123 行）——从 SQLite 提取区间证据}
+Nsight Systems 把 \fn{.nsys-rep} 导出成 \fn{.sqlite} 后，本脚本直接连接 SQLite 查询：
+\begin{enumerate}
+  \item 从 \texttt{NVTX\_EVENTS} 表查出文本等于 \fn{--range}（默认 \texttt{"STEADY\_STATE\_25"}，CIFAR 用 \texttt{"CIFAR\_RFF\_ASYNC\_25"}）的区间起止时间戳 \fn{start, end}（单位纳秒）；
+  \item 用三条 SQL 按 \texttt{start >= range\_\allowbreak{}start and start <= range\_\allowbreak{}end} 过滤：统计 \texttt{CUPTI\_\allowbreak{}ACTIVITY\_\allowbreak{}KIND\_\allowbreak{}RUNTIME} 的 CPU API 调用（名称、次数、累计 ns）、\texttt{CUPTI\_\allowbreak{}ACTIVITY\_\allowbreak{}KIND\_\allowbreak{}MEMCPY} 按 \fn{copyKind} 和 \fn{streamId} 分组的字节数与耗时、\texttt{CUPTI\_\allowbreak{}ACTIVITY\_\allowbreak{}KIND\_\allowbreak{}KERNEL} 按 kernel 短名分组的次数/总时长/平均时长（并统计 \fn{graphNodeId} 非空非零的次数 \texttt{graph\_instances}，用来判断 kernel 是在 CUDA Graph 里执行的还是图外单独启动的）；
+  \item 辅助函数 \texttt{\_merge(intervals)}（区间合并）与 \texttt{\_\allowbreak{}overlap\_\allowbreak{}ns(first, second)}（双指针求两个区间集合交集总时长）计算 H2D memcpy 区间与所有 GPU kernel 执行区间的\textbf{时间线重叠长度}及占 H2D 总时长的比例 \texttt{h2d\_\allowbreak{}compute\_\allowbreak{}overlap\_\allowbreak{}percent}。
+\end{enumerate}
+注意 \fn{copyKind} 是 CUPTI 枚举整数：在脚本和报告统计里 \fn{1} 代表 Host-to-Device（H2D），\fn{2} 代表 Device-to-Host（D2H），\fn{8} 代表 Device-to-Device（D2D 显存内部拷贝）——这与我们在第 \ref{ch:infra} 章看到的 \texttt{MEM 1 / MEM 2 / MEM 8} 完全对应。另外这个脚本能算出“H2D 与 kernel 重叠率”，但不能直接算出“compute stream 实际暴露等待占比”（那要靠预取器自己用 \texttt{wait\_start/wait\_done} 测的 event 数据），所以 CIFAR 报告同时引用了两套来源。
+
+\section{精确核算子实测结果}
+
+\subsection{全尺寸与切片微基准延迟表}
+表 \ref{tab:kernel-bench-results} 汇总了 \src{reports/} 下正式落盘的核微基准结果（$N=510{,}000, d=90, b=2048$，除特别注明外均为 BF16 Flash，\texttt{split=16, warps=4, stages=2}）。
+
+\begin{table}[htbp]
+\centering
+\caption{精确核交叉 matvec 微基准实测（来源：\texttt{reports/kernel\_*.json}）}
+\label{tab:kernel-bench-results}
+\scriptsize
+\begin{tabularx}{\linewidth}{L{2.6cm}rrrrrrY}
+\toprule
+核与配置 & 中位 ms & 最小--最大 ms & split & 寄存器 & spill & 峰值分配 MiB & 对照 ms 与加速比 \\
+\midrule
+RBF BF16（auto 正式） & \textbf{1.892864} & 1.539--2.691 & 16 & 88 & 0 & 275.35 & KeOps FP32 316.561 ms（本机重测 167.2$\times$；对旧基线 256.75 ms 为 \textbf{135.6$\times$}） \\
+Matérn-1/2 BF16 & 2.145280 & 1.558--3.850 & 16 & 87 & 0 & 275.35 & KeOps 274.913 ms（128.2$\times$） \\
+Student-t BF16 & 1.984000 & 1.560--4.007 & 16 & 87 & 0 & 275.35 & KeOps 268.697 ms（135.4$\times$） \\
+ArcCos-0 BF16 & 1.934336 & 1.928--2.125 & 16 & 104 & 0 & 277.30 & 全尺寸稠密对照未测 \\
+ArcCos-1 BF16 & 2.897920 & 2.889--3.049 & 16 & 89 & 0 & 277.30 & 全尺寸稠密对照未测 \\
+Matérn-1/2 FP32+TF32 & 3.537424 & 3.530--3.687 & 16 & 119 & 0 & 368.74 & 比同核 BF16 慢约 65\%，显存多约 93 MiB \\
+Laplace KeOps FP32 & 207.970 & 207.68--208.69 & — & — & — & 177.95 & 不在 Flash 白名单，保留 KeOps \\
+ArcCos-0 BF16（切片 $N=8192, b=512$） & 0.141312 & 0.133--0.205 & 32 & 104 & 0 & 4.63 & 稠密 \texttt{reference\_dense} 0.399872 ms（2.83$\times$） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+解读这些数字时的几个注意点：
+\begin{itemize}
+  \item \textbf{135.6$\times$ 和 167.2$\times$ 的区别只是分母不同}：README 中“256.75 ms, KeOps FP32 $\to$ 1.892864 ms，135.6$\times$”的 KeOps 分母来自早期历史记录；而 \texttt{reports/kernel\_\allowbreak{}rbf\_\allowbreak{}keops.json} 在本机重测 KeOps 得到的中位延迟是 \textbf{316.561401 ms}，相除得 $316.5614 / 1.892864 \approx 167.24$。同一份 \src{README.md} 与 \texttt{FINAL\_REPORT.md} 引用的是 135.6$\times$ 这个保守口径。单看 KeOps 对照本身（207–316 ms）与 Triton（1.66–2.90 ms）相差两个数量级，跨两个数量级的量级差距不受分母选择影响。
+  \item 全尺寸 ArcCos 的稠密对照为什么没测？因为 $b \times N$ FP32 核矩阵单份就要 $3.89\ \text{GiB}$（若按 dense 矩阵再乘向量会物化多份中间缓冲，显存和带宽开销巨大），所以改用较小切片 $N=8192, b=512$ 测对照：Flash 仍快约 2.83 倍且峰值显存只有约 4.6 MiB（对照稠密约 95 MiB）。该切片 \texttt{auto\_split} 算出 \texttt{row\_tiles=8}，\texttt{ratio = 512//8 = 64}，截到上限 \fn{split=32}，grid 为 $(8, 32, 1)$ 共 256 CTA（与第 \ref{ch:infra} 章公式一致）。
+  \item 所有 Flash BF16 kernel 的 \texttt{n\_spills} 全部为 \textbf{0}——没有任何寄存器溢出到显存的慢速 local memory，这是保证延迟在 1–2 ms 量级的关键编译指标之一。
+  \item 部分 JSON（如 \texttt{kernel\_\allowbreak{}matern\_\allowbreak{}bf16.json} 的 min 1.558 ms 与 max 3.850 ms）波动较大，说明 GPU 时钟频率或并发负载会影响单次 kernel 时序；这也是为什么报告统一用\textbf{中位数}而不是最小值或均值。早期还存在不同提交阶段的同名记录（例如 \texttt{kernel\_rbf\_bf16.json} 的 3.267 ms 对应早期 \texttt{split=8, warps=None, stages=None} 的开发态配置），引用时应优先用 \texttt{kernel\_\allowbreak{}rbf\_\allowbreak{}bf16\_\allowbreak{}auto.json} 的正式 \texttt{split=16, w=4, st=2} 结果。
+\end{itemize}
+
+\subsection{FP64 Golden 精度对照（MSD 切片）}
+表 \ref{tab:kernel-acc} 给出 \texttt{reports/msd\_\allowbreak{}kernel\_\allowbreak{}accuracy.json}（真实 MSD 标准化切片，\texttt{n=512, rows=64, d=90}）的全部数值，所有变体 \fn{finite=True}。
+
+\begin{table}[htbp]
+\centering
+\caption{五种核不同精度配置的相对 L2 误差与最大绝对误差（FP64 golden 对照）}
+\label{tab:kernel-acc}
+\small
+\begin{tabularx}{\linewidth}{l l Y Y l l Y Y}
+\toprule
+核（order） & 配置 & Rel L2 & Max Abs & 核（order） & 配置 & Rel L2 & Max Abs \\
+\midrule
+RBF (0) & BF16 & $1.640\times10^{-4}$ & 0.00498 & Student-t (0) & BF16 & $1.097\times10^{-4}$ & 0.00359 \\
+RBF (0) & TF32 & $1.443\times10^{-4}$ & 0.01039 & Student-t (0) & TF32 & $1.093\times10^{-4}$ & 0.01044 \\
+RBF (0) & strict FP32 & $1.252\times10^{-7}$ & $3.85\times10^{-6}$ & Student-t (0) & strict FP32 & $1.074\times10^{-7}$ & $3.76\times10^{-6}$ \\
+Matérn-1/2 (0) & BF16 & $5.360\times10^{-5}$ & 0.00510 & ArcCos (0) & BF16 & $8.00\times10^{-4}$ & 0.0354 \\
+Matérn-1/2 (0) & TF32 & $9.356\times10^{-5}$ & 0.01168 & ArcCos (0) & TF32 & $1.304\times10^{-3}$ & 0.0317 \\
+Matérn-1/2 (0) & strict FP32 & $7.985\times10^{-7}$ & $8.77\times10^{-5}$ & ArcCos (0) & strict FP32 & $1.19\times10^{-5}$ & $3.98\times10^{-4}$ \\
+ArcCos (1) & BF16 & $4.449\times10^{-4}$ & 0.9607 & Laplace (0) & KeOps FP32 & $2.45\times10^{-7}$ & $8.08\times10^{-6}$ \\
+ArcCos (1) & TF32 & $3.360\times10^{-4}$ & 1.2169 & ArcCos (1) & strict FP32 & $1.34\times10^{-7}$ & $2.17\times10^{-4}$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+三点直观解释：
+\begin{enumerate}
+  \item BF16 模式下各核相对 L2 误差都在 $10^{-4}\sim10^{-3}$ 量级——虽然单个坐标有 $0.4\%$ 量化，但经过 90 维求和以及平滑核函数后误差被大量平均掉了，只有 $0.01\%\sim0.08\%$ 的相对误差。
+  \item \textbf{TF32 并不保证误差比 BF16 更小}（例如 ArcCos-0 的 TF32 Rel L2 为 $1.30\times10^{-3}$，反而高于 BF16 的 $8.0\times10^{-4}$）。原因是 BF16 的尾数其实比 TF32 少 3 位（BF16 尾数 7 位、TF32 尾数 10 位），单看内积精度 TF32 更高；但内积只是中间量，\fn{exp}/\fn{sqrt}/\fn{acos} 的非线性放大或抵消、以及 \fn{stat}（FP32 未量化范数）与低精度 \fn{dot} 之间的交叉误差，使得最终核值误差不能简单地按尾数位多少排序。
+  \item ArcCos-1 的 \texttt{max\_abs} 接近甚至超过 1（BF16 为 0.96、TF32 为 1.22）并不是“核值从 $[0,1]$ 算错了”——ArcCos-1 核值本身带有 $\norm{x}\norm{y}$ 因子，单个核值量级就有几十上百，绝对误差 1 对应的相对比例也就是 $10^{-2}$ 左右、整体 Frobenius 范数相对误差仍是 $3\sim4\times 10^{-4}$。判断精度要同时看 \texttt{rel\_l2} 和核值本身的尺度。
+\end{enumerate}
+
+\section{DW-ADMM 微基准、扫参与 Profiler 证据}
+\label{sec:results-dwadmm}
+
+\subsection{Eager / Graph / 编译 Graph 对照与 \texttt{cg\_steps} 扫描}
+第 \ref{ch:infra} 章表 \ref{tab:dwadmm-decomp} 已经列出核心对照数据；这里补充 \texttt{cg\_steps} 与 \fn{window} 扫参的完整实测数字（均来自 \texttt{reports/dwadmm\_\allowbreak{}b2048\_\allowbreak{}*.json}，未编译 PCG 的 Graph 系列）：
+
+\begin{table}[htbp]
+\centering
+\caption{DW-ADMM \texttt{cg\_steps} 与 \fn{window} 扫参（$b=2048, m=1$，来源：\src{reports/} JSON）}
+\label{tab:cg-sweep}
+\small
+\begin{tabularx}{\linewidth}{Y c c c c Y}
+\toprule
+JSON 文件 & \texttt{cg\_steps} & \fn{window} & Graph 中位 ms & ADMM 轮数 & 相对 \fn{cg8} 基线 \\
+\midrule
+\texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg4.json} & 4 & 4 & 10.833140 & 32 & $2.47\times$ 慢 \\
+\texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg6.json} & 6 & 4 & 6.435460 & 24 & $1.47\times$ 慢 \\
+\texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg8.json} & 8 & 4 & \textbf{4.390119} & 12 & $1.00\times$（最优） \\
+\texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg10\_\allowbreak{}gpu5.json} & 10 & 4 & 5.169200 & 12 & $1.18\times$ \\
+\texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg12.json} & 12 & 4 & 9.593420 & 12 & $2.19\times$ 慢 \\
+\texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg16.json} & 16 & 4 & 6.491850 & 8 & $1.48\times$ \\
+\texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg8\_\allowbreak{}w2.json}（\fn{cg=8, window=2}） & 8 & 2 & 4.864530 & 12 & $1.11\times$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+从表中能直观看出一个反直觉但合理的规律：\texttt{cg\_steps} 从 8 增加到 10 或 12 时，ADMM 轮数并没有继续减少（都还是 12 轮，因为 \fn{window=4} 检查粒度限制，最优解恰好在第 9–12 轮之间触发停机，小于 12 的步数都按整窗向上取到 12）；而 \fn{cg=12} 每轮 ADMM 又硬跑 12 步 PCG，自然比 \fn{cg=8} 慢一倍多。反过来 \fn{cg=4} 虽然每轮 PCG 便宜，但因为每轮解得不够准，ADMM 轮数涨到 32 轮，总时间反而更长。同理 \fn{window=2}（\texttt{cg8\_w2}）虽然能更早探测停机（5.17 ms 未整窗/2 窗场景）但本例 ADMM 轮数仍是 12（6 个 window），多检查 3 次证书的额外开销让它比 \fn{window=4} 慢了约 0.47 ms。
+
+同时注意编译开关的波动：仓库里 \texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg8\_\allowbreak{}compile.json}（非 GPU5 的另一次记录）中 Graph 中位是 \textbf{3.65861 ms}，而正式验收的 \texttt{dwadmm\_\allowbreak{}b2048\_\allowbreak{}cg8\_\allowbreak{}compile\_\allowbreak{}gpu5.json} 是 \textbf{2.500505 ms}——同是编译 PCG + Graph、同样 12 轮 ADMM，不同次运行或 GPU 频率状态差了约 1.1 ms。因此引用 README 的 2.500505 ms 时要明确对应 \texttt{\_compile\_gpu5.json} 这份正式验收文件；并且它的 \texttt{capture\_s} 为 $4.893\ \text{s}$（未编译 Graph 的 \texttt{capture\_s} 只有约 $0.07\ \text{s}$），说明这 4.8 秒里绝大部分是 \fn{torch.compile} 的首次编译耗时。
+
+\subsection{MSD 端到端 25 步稳态组件分解与 nsys 证据}
+\src{README.md} 只给了端到端每步 $3.86\sim4.14$ ms 的总数；下面看时间具体花在哪（对应 \texttt{reports/msd\_\allowbreak{}huber\_\allowbreak{}final.json} 的训练配置：MSD $N=463{,}715, d=90$，Huber $\delta=1.5$，\texttt{cg\_steps=10}，纯 BF16）。
+
+表 \ref{tab:msd-profile-comp} 给出 \texttt{reports/msd\_\allowbreak{}huber\_\allowbreak{}final\_\allowbreak{}torch\_\allowbreak{}profile.json} 的 25 步稳态分段计时（wall 均值 \textbf{7.056846 ms/step}——挂着 torch profiler 时插桩开销使 wall 变大）以及干净 nsys 区间 \texttt{STEADY\_STATE\_25}（\texttt{reports/msd\_\allowbreak{}huber\_\allowbreak{}final\_\allowbreak{}nsys\_\allowbreak{}analysis.json}，区间总长 $142.554568\ \text{ms}$，即 \textbf{5.702183 ms/step}，比最终 10,000 步平均 \texttt{ms\_per\_outer=4.1436} 略高，因为短窗口包含前期块缓存和图回放/证书检查分布差异）。
+
+\begin{table}[htbp]
+\centering
+\caption{MSD Huber 稳态组件耗时分解（\texttt{ms\_per\_step} 口径见正文）}
+\label{tab:msd-profile-comp}
+\small
+\begin{tabularx}{\linewidth}{L{4.0cm}rrr Y}
+\toprule
+组件 / NVTX 标签 & Torch profiler 均值 ms & 中位 ms & 标签内占比 & 实际执行内容说明 \\
+\midrule
+\texttt{1\_BACKEND\_K\_BB} & 0.120960 & 0.088416 & 1.77\% & \texttt{dense\_block} 严格 FP32 $b \times b$ 核块 \\
+\texttt{2\_BACKEND\_CROSS\_TERM} & 0.026337 & 0.010720 & 0.38\% & \texttt{beta\_\allowbreak{}B - K\_\allowbreak{}blk @ alpha}（cuBLAS SGEMM \texttt{ampere\_\allowbreak{}sgemm\_\allowbreak{}128x64\_\allowbreak{}tn} 平均 $0.0305\ \text{ms}$） \\
+\texttt{3\_DWADMM\_TOTAL} & \textbf{5.061311} & 5.032032 & \textbf{73.90\%} & 图化 DW-ADMM（回放 + 图外证书检查） \\
+\texttt{4\_\allowbreak{}BACKEND\_\allowbreak{}STATE\_\allowbreak{}UPDATE} & \textbf{1.640361} & 1.639872 & \textbf{23.95\%} & 增量计算与 Triton \texttt{block\_update} 更新 \fn{beta} \\
+未标注外层平均/杂项 & 0.207877（wall 差值） & — & 2.95\%（wall） & 滑动平均、Python 循环开销 \\
+\midrule
+合计 & wall 7.056846 & — & 100\%（wall） & 干净 nsys 区间 wall 为 5.702 ms/step \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+干净 nsys JSON 里的 GPU 活动统计给了我们几个非常有说服力的事实：
+\begin{itemize}
+  \item \texttt{\_\allowbreak{}flash\_\allowbreak{}dot\_\allowbreak{}matvec\_\allowbreak{}kernel} 在 25 步里恰好出现 \textbf{25 次}（每步恰好 1 次——正是 \texttt{block\_update}！没有 cross kernel，印证了第 \ref{ch:infra} 章对 \texttt{2\_BACKEND\_CROSS\_TERM} 标签的分析），平均 GPU 纯执行时间 \textbf{1.3004 ms}，\texttt{graph\_instances = 0}（不在 CUDA Graph 内）。对比状态更新标签总耗时 $1.640\ \text{ms}$，多出的约 $0.34\ \text{ms}$ 来自 \fn{delta} 减法、host 启动与写回累加等周边开销。
+  \item GPU 上出现了 \textbf{3165 次} \texttt{vectorized\_\allowbreak{}elementwise\_\allowbreak{}kernel}（平均每次仅 $0.0014\ \text{ms} = 1.4\ \mu\text{s}$）和 338 次 \texttt{reduce\_kernel}——其中相当一部分来自图外 eager 跑的 \texttt{compute\_eps\_cert}（每个 window 检查一次，每个检查点要做 \fn{torch.where}、\fn{clamp}、\fn{sum} 等十几个小向量算子）和外层滑动平均（每步 6 个 \texttt{mul\_/add\_} kernel）。\fn{cudaLaunchKernel} 在 25 步里还有 \textbf{3772 次}（CPU 端 API 总耗时 30.64 ms，平均每步约 150 次 launch、1.2 ms CPU 发射时间）——其中很多是在等前一个同步点之后才发出的，因此没有完全重叠进 GPU 执行里。因此把 \texttt{compute\_eps\_cert} 或 \fn{block_cross} 进一步融合或纳入图回放属于尚未实现的优化方向，当前代码已将 PCG 主循环纳入 CUDA Graph。
+  \item CPU 侧 API 计数严格验证第 \ref{ch:infra} 章的同步模型：\fn{cudaGraphLaunch} \textbf{47 次}、\texttt{cudaStreamSynchronize} \textbf{47 次}（CPU 侧累计 0.3205 ms）、D2H memcpy \textbf{47 次共 47 字节}、\fn{cuLaunchKernelEx}（Triton 启动 API）\textbf{25 次}（对应每步 1 次 Triton kernel，CPU 侧总耗时 $0.2607\ \text{ms}$），D2D memcpy 441 次（$421.86\ \text{MB}$，耗时 $0.733\ \text{ms}$）。
+\end{itemize}
+
+\section{端到端实测：精确核 MSD 与相关回归}
+\subsection{MSD KRR 与 Huber 正式验收结果}
+表 \ref{tab:msd-e2e} 直接取自 \texttt{reports/msd\_\allowbreak{}krr\_\allowbreak{}final.json}、\texttt{reports/msd\_\allowbreak{}huber\_\allowbreak{}final.json}（与 \src{README.md} 一致）。
+
+\begin{table}[htbp]
+\centering
+\caption{MSD 精确 RBF 核 10,000 外层步正式验收结果（RTX 4090，\fn{b=2048}, \fn{c=1}, 纯 BF16, seed=42）}
+\label{tab:msd-e2e}
+\small
+\begin{tabularx}{\linewidth}{L{4.4cm}rr}
+\toprule
+指标 & KRR（\fn{criterion=mse}） & Huber（\fn{delta=1.5}） \\
+\midrule
+\texttt{total\_s}（数据准备后端到端，s） & \textbf{39.045993} & \textbf{41.834204} \\
+\texttt{fit\_wall\_s} / \texttt{ms\_per\_outer}（ms） & 38.629378 s / 3.862938 & 41.436026 s / 4.143603 \\
+\texttt{init\_s}（s） & 0.167322 & 0.182669 \\
+\texttt{prediction\_eval\_s}（s） & 0.249290 & 0.215502 \\
+测试 \texttt{rel\_err}（阈值见注） & \textbf{0.004482217} & \textbf{0.004497632} \\
+\fn{mse-raw} & 78.950676 & 79.302917 \\
+原始目标 \texttt{primal\_objective} & 139,043.219 & 128,350.117 \\
+对偶目标 \texttt{dual\_objective} & 138,869.828 & 128,234.008 \\
+对偶间隙 \texttt{dual\_gap} & 173.391（相对 gap 约 0.125\%） & 116.109（相对 gap 约 0.090\%） \\
+峰值 \fn{allocated} 显存（GiB） & 0.692（743,394,816 B） & 0.724（777,295,360 B） \\
+峰值 \fn{reserved} 显存（GiB） & \textbf{0.836}（897,581,056 B） & \textbf{0.877}（941,621,248 B） \\
+\texttt{box\_violation} / \texttt{alpha\_finite} & 0.0 / True & 0.0 / True \\
+\texttt{n\_sv}（支持向量数） & 463,715（全体样本） & 463,715（全体样本） \\
+核 \fn{gamma} & \multicolumn{2}{c}{0.005476397927850485（由前 10,000 样本 \fn{pdist} 估计）} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+补充说明：
+\begin{itemize}
+  \item 两个模型的测试 \texttt{rel\_err} 都低于目标验收阈值（KRR 阈值 $\le 4.487\times10^{-3}$，Huber 阈值 $\le 4.506\times10^{-3}$）并达到 stretch 时间目标（$\le 60\ \text{s}$）；两者 \fn{primal} 均略大于 \fn{dual}（满足弱对偶关系），相对对偶间隙只有千分之一左右，说明 10,000 步 DBCD 后解已经相当收敛。
+  \item \texttt{box\_violation} 严格为 0.0，\texttt{alpha\_finite=True}。MSD 回归 \texttt{sv\_tol=0}（非 LogLoss 默认），且 Huber 有限盒下大量样本接近边界，所以按 \texttt{sv\_tol} 统计的 \texttt{n\_sv} 等于全部训练样本数（这是代码统计口径的定义，不是 bug）。
+  \item 关于基线对照的诚实说明：\src{README.md:61} 和 \texttt{FINAL\_REPORT.md} 指出早期“35–36 分钟 MSD 参考”是在 \textbf{RTX 3080} 上测的历史数字，并不是同 GPU 对照实验；RTX 4090 的 39–42 秒属于硬件换代加全套 Infra 优化共同作用的结果，报告不应把跨卡差距直接当成纯软件加速比。
+\end{itemize}
+
+\subsection{端到端 \texttt{cg\_steps} 消融与 HIGGS/SUSY 补充数据}
+表 \ref{tab:cg-e2e} 给出 MSD Huber（\fn{delta=1.5}, 纯 BF16, 每 1000 步验证一次，阈值 \texttt{rel\_err <= 0.004506}）的真实任务消融（由对应 JSON 的 \texttt{fit\_history} 读取首个达标点及最终值）。
+
+\begin{table}[htbp]
+\centering
+\caption{\texttt{cg\_steps} 对 MSD Huber 端到端收敛时间的影响}
+\label{tab:cg-e2e}
+\small
+\begin{tabularx}{\linewidth}{c c Y Y Y Y}
+\toprule
+\texttt{cg\_steps} & 首次达标步数 & 首次达标 \texttt{train\_time}（s） & 最终 \texttt{rel\_err} & 最终 \texttt{total\_s}（s） & JSON 来源（\src{reports/}） \\
+\midrule
+4 & 2000 & 15.562896 & 0.00449706 & 63.438113 & \texttt{...\_\allowbreak{}cg4\_\allowbreak{}checkpoints.json} \\
+6 & 2000 & 11.440857 & 0.00449721 & 44.630751 & \texttt{...\_\allowbreak{}cg6\_\allowbreak{}checkpoints.json} \\
+\textbf{10} & 2000 & \textbf{11.291188} & 0.00449763 & \textbf{38.179665} & \texttt{...\_\allowbreak{}cg10\_\allowbreak{}checkpoints.json} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+（JSON 文件名前缀均为 \texttt{msd\_\allowbreak{}huber\_\allowbreak{}delta1\_\allowbreak{}5\_\allowbreak{}cg}。三者在第 1000 步 checkpoint 的 \texttt{rel\_err} 都还没压到阈值之下、第 2000 步都首次达标，而 \fn{cg=10} 达到阈值的纯训练时间最短、10,000 步最终总耗时也最低，因此生产默认保留 \texttt{cg\_steps=10}。精度 schedule 消融已见表 \ref{tab:prec-schedule}，纯 BF16 同样优于 \texttt{bf16\_tf32}。）
+
+其他精确核补充落盘数据（供参考，非主验收表）：HIGGS KRR（\texttt{higgs\_krr\_final.json}）总耗时 $2955.87\ \text{s}$（其中 \texttt{fit\_wall\_s} 为 $1594.93\ \text{s}$，\texttt{ms\_per\_outer} 为 $106.33\ \text{ms}$，而最终预测与评估 \texttt{prediction\_eval\_s} 高达 $1360.41\ \text{s}$——因为精确核 HIGGS 最终预测和逐块 primal-dual 要在大测试集上反复算核矩阵！），\fn{primal/dual} 为 $2.344\times 10^7 / 1.861\times 10^7$，峰值保留显存 $2.55\ \text{GiB}$，盒违反 0；SUSY KRR（\texttt{susy\_krr\_final.json}）\texttt{total\_s} 为 $70.27\ \text{s}$，\texttt{ms\_per\_outer} 为 $6.69\ \text{ms}$，峰值保留显存约 $1.85\ \text{GiB}$。
+
+\section{Out-of-core CIFAR-5M 与 RFF 实测剖析}
+\label{sec:results-cifar}
+
+\subsection{15,000 步正式验收结果与收敛轨迹}
+正式配置（\texttt{reports/CIFAR5M\_\allowbreak{}REPORT.md}）：平方铰链 SVM（\fn{criterion=svm}），Laplace 核 + RFF（\texttt{n\_rff=100000}），\fn{c=8}，\texttt{blksz=2048, eval\_\allowbreak{}blksz=4096}，OvR $m=10$，\texttt{max\_iter=15000}，\texttt{m\_chunk=16384}，\texttt{--rff-projection-precision fp32}，async 预取，\texttt{--validate-during-fit --final-primal-dual}，seed 42，\texttt{gamma=0.\allowbreak{}00016259055701084435}。
+
+从 \texttt{reports/cifar5m\_\allowbreak{}svm\_\allowbreak{}lap\_\allowbreak{}rff100k\_\allowbreak{}15000.log} 内嵌的 JSON 提取的精确指标如下：
+\begin{itemize}
+  \item \textbf{时间}：\texttt{total\_\allowbreak{}s = 1125.861694 s}（约 18 分 46 秒，含 15 次周期验证）；其中纯训练时间 \texttt{train\_\allowbreak{}time = 763.391855 s}（\textbf{50.892790 ms/outer}），累计周期验证与日志评估时间 \texttt{eval\_\allowbreak{}time = 258.479958 s}（15 次全测试集预测，平均每次约 17 秒）；初始化 \texttt{init\_s = 16.1736 s}（主要是 CPU/GPU 生成 $100{,}000 \times 3072$ 的 Cauchy 权重和缓冲分配）；最后全量预测 + primal/dual 检查合计 \texttt{prediction\_\allowbreak{}eval\_\allowbreak{}s = 85.6280 s}。而 JSON 顶层的 \texttt{ms\_per\_outer}（\texttt{1000 * fit\_\allowbreak{}wall\_\allowbreak{}s / max\_\allowbreak{}iter}）约为 \textbf{66.5 ms/step}，因为它分母里的 \texttt{fit\_wall\_s} 含了这 258 秒验证开销——读 CIFAR 报告时一定要区分 \fn{50.89 ms}（纯训练）和 \fn{66.5 ms}（含验证的 \texttt{fit\_wall} 均值）。
+  \item \textbf{精度与目标}：测试准确率 \texttt{acc = 73.158725\%}（验收目标约 73–74.5\%，通过）；\texttt{primal = 26,486,002.0}，\texttt{dual = 24,542,046.0}，\fn{gap = 1,943,956.0}（相对 primal 约 7.34\%，说明 15k 步时目标间隙尚未完全压到 0，但泛化精度已进入预期区间）；\texttt{alpha\_finite=True}，\texttt{box\_violation=0.0}，\texttt{n\_sv = 3,817,245}（约 95.4\% 样本的 \texttt{avg\_alpha} 非零）。
+  \item \textbf{显存}：峰值 allocated \textbf{3.0855 GiB}（$3{,}312{,}998{,}400$ B），峰值 reserved \textbf{3.2383 GiB}（$3{,}477{,}078{,}016$ B）——远低于 4.5 GiB 的显存上限目标，相比 RTX 4090 的 24 GB 只用了不到七分之一！
+  \item \textbf{收敛轨迹}（\texttt{fit\_history} 中抽出的测试 \fn{acc} 与累计 \texttt{train\_time}）：第 1,000 步 \textbf{64.78\%}（55.40 s）$\to$ 第 4,000 步 \textbf{68.38\%}（209.09 s）$\to$ 第 8,000 步 \textbf{71.90\%}（407.25 s）$\to$ 第 13,000 步 \textbf{73.30\%}（661.84 s）$\to$ 第 14,000 步峰值 \textbf{73.38\%}（712.76 s）$\to$ 第 15,000 步 \textbf{73.16\%}（763.39 s）。可以看到精度在约 13k–14k 步进入平台期，后期略有小幅随机波动——这是均匀随机有放回选块 + 未使用平均系数做 \fn{InexactJoker} 预测的常见表现。所有 checkpoint \fn{finite} 均为 1。
+
+  \begin{caveatbox}[磁盘上同名 JSON 已被后续 20,000 步运行覆盖]
+  当前 \fn{reports/} 目录下的文件 \texttt{cifar5m\_\allowbreak{}svm\_\allowbreak{}lap\_\allowbreak{}rff100k\_\allowbreak{}15000.json} 已被后续一次 commit \fn{fd307cf} 的 \textbf{20,000 步}运行覆盖（其 JSON 内部 \texttt{config.max\_\allowbreak{}iter=20000}、\texttt{acc=73.603\%}、\texttt{total\_s=1429.80}），而同名 \fn{.log} 文件末尾仍保留着 15,000 步验收的完整 JSON 与 \texttt{fit\_history}。本节表格的 15k 数字取自该 \fn{.log} 内嵌 JSON 与 \texttt{CIFAR5M\_REPORT.md}，两者一致。
+  \end{caveatbox}
+\end{itemize}
+
+\subsection{25 步稳态 sync vs async 预取对照}
+表 \ref{tab:prefetch-sync-async} 来自 \texttt{reports/cifar\_\allowbreak{}rff\_\allowbreak{}profile.json}（同进程依次跑 sync 与 async，各 warmup 10 步、测 25 步稳态，\fn{profile=True}）。这里不含周期验证。
+
+\begin{table}[htbp]
+\centering
+\caption{CIFAR RFF 25 步稳态同步/异步预取对比（来源：\texttt{cifar\_rff\_profile.json}）}
+\label{tab:prefetch-sync-async}
+\small
+\begin{tabularx}{\linewidth}{Y Y Y}
+\toprule
+指标 & sync 模式 & async 模式 \\
+\midrule
+每步墙钟 \texttt{ms\_per\_step} & \textbf{58.0642 ms} & \textbf{52.7882 ms}（快约 9.1\%） \\
+RFF forward（标签 1 + 标签 2） & 41.2402 ms & 41.8367 ms \\
+DW-ADMM（标签 3，$m=10$） & 8.7036 ms & 8.4211 ms \\
+$\thv$ / 状态更新（标签 4） & 1.3650 ms & 1.3002 ms \\
+暴露给 compute stream 的 H2D 等待 \texttt{h2d\_wait\_mean\_ms} & 3.4551 ms（占墙钟 \textbf{5.950\%}） & \textbf{0.0102 ms}（占墙钟 \textbf{0.0193\%}） \\
+后台 H2D 拷贝事件自身时长 \texttt{h2d\_copy\_mean\_ms} & 3.4551 ms & 3.8078 ms（完全重叠在后台） \\
+CPU 等待 staging 累计 \texttt{cpu\_staging\_stall\_s} & 0.0 s & 0.0 s \\
+\midrule
+25 步后 \texttt{peak\_reserved} 显存 & 3.2383 GiB（3,477,078,016 B） & 3.5000 GiB（3,758,096,384 B，含一次完整评估与输出） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+表中 \fn{async} 的结果条目是 \fn{results[1]}（它包含了一次评估调用后记录的峰值保留显存，因此为 3.50 GiB；sync 条目没有跑额外评估所以为 3.238 GiB）。单看组件：async 的 RFF forward 约 41.84 ms（占 52.79 ms 墙钟的约 79.2\%），DW-ADMM 约 8.42 ms（约 16.0\%），$\thv$ 更新约 1.30 ms（约 2.5\%），未标注的外层平均/调度间隙约 1.2 ms。
+
+\subsection{独立 Nsight Systems 时间线证据：H2D 重叠与 GPU 忙时占比}
+在另一个独立进程用 nsys 采集 async 模式（区间 \texttt{CIFAR\_RFF\_ASYNC\_25}，\texttt{reports/cifar\_\allowbreak{}rff\_\allowbreak{}async\_\allowbreak{}clean\_\allowbreak{}nsys\_\allowbreak{}analysis.json} 与对应 \fn{.sqlite}）的数据进一步区分了 H2D 时间线重叠与计算流实际暴露的等待，并定位剩余的 GPU 空闲间隙：
+
+\begin{enumerate}
+  \item \textbf{H2D 传输与重叠}：区间内区间墙钟总长为 \textbf{1,296.688 ms}（折合每步 $51.868\ \text{ms}$）。H2D memcpy（\fn{copyKind=1}）共 \textbf{25 次}（每步一块 $24\ \text{MiB}$），总字节数 $629{,}145{,}600$ B，在 GPU 时间线上发生的总时长为 \textbf{91.325 ms}（平均每次约 3.65 ms）。通过 \texttt{analyze\_nsys.py} 的区间交集算法（并用 SQLite 复核）算得：H2D 区间与 GPU kernel 执行区间的重叠部分为 \textbf{58.240 ms}，即时间线重叠率为 \textbf{63.77\%}。
+    那剩下的 36\% H2D 时间发生在哪？主要发生在启动填充和步边界处 compute stream 正处于证书检查等同步点的时候——但即便如此，因为 compute stream 通过 \texttt{wait\_event} 排在 H2D 之后的 kernel 并不总在等某一块数据，最终 compute stream 实际空等 H2D 的时间占比只有 \textbf{0.0191\%}（与上一张表的 0.0193\% 相互印证）。\textbf{“H2D 时间线重叠率（63.77\%）”和“compute 流暴露等待占比（0.0191\%）”是两个不同视角的指标，CIFAR 报告专门强调不要把前者当成 stall}。区间内 \texttt{cudaStreamWaitEvent} 共 50 次：25 次是 compute stream 等 H2D 的 \texttt{h2d\_done}，另外 25 次是 copy stream 等旧块计算的 \texttt{compute\_done}，API 总耗时合计仅 0.202 ms。
+  \item \textbf{CPU 侧活动}：\fn{cudaGraphLaunch} 共 \textbf{102 次}（25 步平均每步约 4.08 个 ADMM window，折合每步约 16.3 个 ADMM sweep 后触发停机——比 MSD 的 7.5 个 sweep 多，因为 CIFAR 是 $m=10$ 的多任务联合块）；D2H memcpy 恰好 \textbf{102 次共 102 字节}（每个 window 1 字节证书）；\texttt{cudaStreamSynchronize} \textbf{102 次}（CPU 侧累计等待 828.124 ms，但这主要是 CPU 在等 GPU 把 window 算完，属于正常的等待 GPU 计算而非额外通信开销）。\fn{cudaLaunchKernel} 仍有 \textbf{8,653 次}（CPU API 总耗时 91.42 ms，平均每步约 346 次 kernel launch、3.66 ms 的 CPU 发射 API 耗时——大多被异步发射流水吸收）。
+  \item \textbf{GPU kernel 忙时占比与空闲气泡}：我们直接用 Python 查询 \texttt{cifar\_\allowbreak{}rff\_\allowbreak{}async\_\allowbreak{}clean.sqlite}，对该 NVTX 区间内所有 kernel 执行区间做并集合并（算法同 \texttt{analyze\_nsys.\_merge}），得到所有 GPU kernel 的\textbf{实际忙碌并集总长为 1,013.73 ms}，占区间总墙钟 \textbf{78.18\%}——剩余约 \textbf{21.82\%（283 ms，折合每步约 11.3 ms）}时间线上没有任何 GPU kernel 在跑！这 21.82\% 的 kernel 间空隙主要对应每步约 4 次的证书停机同步点（CPU 被唤醒、读取 1 字节结果、Python 判断、回到循环发起下一轮 \fn{graph.replay()} 和图外证书算子的间隙）以及少量 Graph 外算子发射间隔。这是当前 RFF 主计算之外最清晰的一块可优化余地（比如把停机证书计算也尽量图化、减少图外小 kernel 链，或适当增大 \fn{window} 减少检查频次——当然增大 \fn{window} 会降低停机及时性，需要消融权衡）。
+  \item \textbf{GPU kernel 内部构成（表 \ref{tab:cifar-kernels}）}：具体耗时构成见表 \ref{tab:cifar-kernels}。
+    \begin{table}[htbp]
+    \centering
+    \caption{CIFAR RFF async 稳态 GPU kernel 类型分布（按总时长排序，前 8 名）}
+    \label{tab:cifar-kernels}
+    \scriptsize
+    \begin{tabularx}{\linewidth}{L{5.4cm}rrrr}
+    \toprule
+    Kernel 名称（CUDA 内核符号） & 次数 & 平均时长 (ms) & 总时长 (ms) & 占全部 kernel 总时长 \\
+    \midrule
+    \texttt{ampere\_\allowbreak{}sgemm\_\allowbreak{}128x128\_\allowbreak{}tn}（FP32 主投影 \fn{x @ W.T}） & 150 & 4.2049 & \textbf{630.74} & \textbf{62.21\%} \\
+    \texttt{ampere\_\allowbreak{}s1688gemm\_\allowbreak{}bf16\_\allowbreak{}...\_\allowbreak{}128x64\_\allowbreak{}...}（BF16 Gram GEMM） & 150 & 0.8752 & 131.27 & 12.95\% \\
+    \texttt{vectorized\_\allowbreak{}elementwise\_\allowbreak{}kernel}（偏置/cos/scale/copy 等） & 6462 & 0.0176 & 113.92 & 11.24\% \\
+    \texttt{elementwise\_kernel}（其他逐元素算子） & 552 & 0.1349 & 74.47 & 7.35\% \\
+    \texttt{ampere\_\allowbreak{}sgemm\_\allowbreak{}32x128\_\allowbreak{}nn}（cross \fn{phase @ theta}） & 150 & 0.1977 & 29.66 & 2.93\% \\
+    \texttt{ampere\_\allowbreak{}sgemm\_\allowbreak{}128x64\_\allowbreak{}tn}（尾 m-chunk 宽 1696 投影等） & 25 & 0.5246 & 13.12 & 1.29\% \\
+    \fn{Kernel2}（PyTorch reduce 等融合核） & 175 & 0.0738 & 12.92 & 1.27\% \\
+    \texttt{ampere\_\allowbreak{}s1688gemm\_\allowbreak{}bf16\_\allowbreak{}...\_\allowbreak{}128x128\_\allowbreak{}...}（cache $\thv$ 更新 GEMM） & 25 & 0.0945 & 2.36 & 0.23\% \\
+    \bottomrule
+    \end{tabularx}
+    \end{table}
+
+    算一算几笔账：
+    \begin{itemize}
+      \item FP32 主投影 SGEMM：150 次对应 25 步 $\times$ 每步 6 个完整 \texttt{m\_chunk=16384} 块（尾块宽 1696 走的是另一款 SGEMM kernel，见表中第 6 行，平均 0.52 ms）。单次满宽投影约 $206.16\ \text{GFLOP} / 4.205\ \text{ms} \approx 49.0\ \text{TFLOP/s}$——RTX 4090 的普通 CUDA Core FP32（非 Tensor Core）公开峰值算力约为 82.6 TFLOP/s，因此 49 TFLOP/s 相当于其约 59% 的峰值利用率，对于严格 FP32 且含非 2 次幂边缘块的 SGEMM 已接近高效区间，说明仅靠调优 SGEMM 库参数可压缩的空间有限——\textbf{RFF Laplace 严格 FP32 投影是整系统第一大耗时来源（占全部 GPU kernel 时间的 62\%）}。
+      \item 若在算法层面对输入或权重做缩放、或更换特征参数化方式以压缩相位动态范围，使相位精度允许 TF32（当前直接开 TF32 会使 cross Rel L2 升至 $1.38\times10^{-2}$），投影矩阵乘才能切换到 TF32 Tensor Core。这类重参数化属于尚未实现的改进方向；当前代码对 Laplace 保持严格 FP32 投影，不应在未解决相位误差前直接打开 \fn{--rff-projection-precision tf32}。
+      \item \fn{vectorized_elementwise_kernel} 出现了 \textbf{6,462 次}（平均每步约 258 次），加上 \fn{elementwise_kernel} 共占总 kernel 时间的 \textbf{18.6\%}（约 188 ms，折合每步约 7.5 ms）。来源是 \src{rff.py} 的 \fn{_project_chunk}：投影 \fn{mm} 之后接 PyTorch eager 的 \fn{phase.add_(bias).cos_().mul_()} 三个独立原位调用，再加 \fn{psi_mm.copy_(phase)} 的 FP32$\to$BF16 转换与 \fn{cross.add_}，7 个 m-chunk 合计产生大量逐元素 kernel，均未经过 \fn{torch.compile} 融合（现有编译只作用于 PCG 的 \fn{_fixed_pcg}）。一个明确的后续改进方向是用单个融合 kernel 完成 bias-add、\fn{cos}、scale 与 BF16 cast，减少这部分显存往返与 launch 次数；该融合目前尚未在代码中实现。
+    \end{itemize}
+\end{enumerate}
+
+\subsection{RFF 数值精度与 SUSY RFF 回归结果}
+\begin{itemize}
+  \item \textbf{CIFAR 投影精度（\texttt{reports/cifar\_\allowbreak{}rff\_\allowbreak{}accuracy.json}）}：已在第 \ref{ch:infra} 章给出全部数字（相位最大绝对值 $84{,}716.26$；严格 FP32 投影下 Gram/cross/$\thv$ 更新/cos 尾块 Rel L2 分别为 $7.79\times 10^{-5}, 7.16\times 10^{-5}, 3.95\times 10^{-5}, 5.65\times 10^{-5}$ 全过 $10^{-3}$；TF32 投影 cross 为 $1.38\times10^{-2}$ 失败）。这组数据直接验证了 Laplace RFF 采用“严格 FP32 投影 + cos 后 BF16 缓存”的数值依据。
+  \item \textbf{SUSY RFF 回归}：磁盘上需区分两类文件：\src{susy_svm_lap_c4_2000.json}（旧版非 chunked 路径记录，峰值 reserved 约 $2.69\ \text{GB}$，\fn{rff_projection_precision_actual = None}）与 Chunked RFF 回归 JSON（文件名带 \fn{_rff_regression} 后缀，对应 \src{reports/CIFAR5M_REPORT.md:157-175} 的引用值）。表 \ref{tab:susy-rff-reg} 取自带后缀的回归 JSON：
+
+  \begin{table}[htbp]
+  \centering
+  \caption{SUSY 的 Chunked RFF 回归实测（来源：\src{reports/}\texttt{*\_rff\_regression.json}）}
+  \label{tab:susy-rff-reg}
+  \small
+  \begin{tabularx}{\linewidth}{L{4.4cm}Y L{1.2cm}Y Y Y}
+  \toprule
+  配置与来源文件 & F1 / AUC / ACC (\%) & \texttt{total\_s} (s) & 峰值 reserved & 投影精度 / 缓存 & 对比旧峰值 \\
+  \midrule
+  SVM + Laplace，\fn{c=4}，2000 步 \newline \texttt{susy\_\allowbreak{}svm\_\allowbreak{}lap\_\allowbreak{}c4\_\allowbreak{}2000\_\allowbreak{}rff\_\allowbreak{}regression.json} & 72.756 / 84.073 / \textbf{77.401} & 59.86 & 910,163,968 B（0.848 GiB） & \fn{fp32} / True & 旧峰值 2,690,646,016 B（约 2.51 GiB），省约 \textbf{66\%} 显存 \\
+  SVM + RBF，\fn{c=1}，1000 步 \newline \texttt{susy\_\allowbreak{}svm\_\allowbreak{}rbf\_\allowbreak{}c1\_\allowbreak{}1000\_\allowbreak{}rff\_\allowbreak{}regression.json} & 75.802 / 85.640 / \textbf{78.667} & 31.70 & 889,192,448 B（0.828 GiB） & \fn{tf32} / True & 同上量级（旧约 2.71 GB），省约 \textbf{67\%} \\
+  \bottomrule
+  \end{tabularx}
+  \end{table}
+  两条配置 \texttt{incore\_actual=True}（SUSY 数据本身在 GPU 内能放下，只是 RFF 特征宽度 $M=10^5$ 大，以前旧 RFF 会物化大特征矩阵导致峰值近 2.5 GiB，现在用分块 + BF16 缓存后峰值压到 0.85 GiB 左右），且 \texttt{alpha\_\allowbreak{}finite/box\_\allowbreak{}violation} 正常。RBF 在 \texttt{projection\_\allowbreak{}precision="auto"} 下自动用 \fn{tf32} 投影也跑出了稳定的精度，与 Laplace 自动 strict FP32 形成对照。
+
+  \item \textbf{MSD 精确路径回归验证（确保加 RFF/预取功能没有拖慢原 Exact 路径）}：在 \texttt{msd\_\allowbreak{}krr\_\allowbreak{}rff\_\allowbreak{}regression\_\allowbreak{}gpu4.json} 和 \texttt{msd\_\allowbreak{}huber\_\allowbreak{}rff\_\allowbreak{}regression\_\allowbreak{}gpu4.json} 中，KRR \texttt{total\_s=36.30 s}（原正式 $39.05\ \text{s}$，甚至更快一些，属正常机器状态波动）、Huber \texttt{total\_s=40.66 s}（原 $41.83\ \text{s}$），峰值 reserved 分别为 $0.836\ \text{GiB}$ 与 $0.877\ \text{GiB}$ 与原值一致，\texttt{rel\_err} 与原正式结果相同，\fn{primal/dual} 一致。
+\end{itemize}
+
+\section{基准测量与结果解读的十条检查项}
+对照上述 benchmark 与 profiler 代码，可靠的性能比较需要核对以下十项测量条件：
+\begin{enumerate}
+  \item \textbf{先确认测量对象是 \fn{block_cross} 还是训练热路径}：\texttt{block\_cross}（Split-N 独立交叉 matvec 基准）在正式训练热路径里并没有被调用——训练每步用的是 \texttt{dense\_block}、\texttt{K\_blk @ alpha} 和 \texttt{block\_update}。
+  \item \textbf{区分微基准计时口径}：\texttt{bench\_kernels.py} 连续入队 CUDA events 最后同步（偏纯 GPU 执行时间），\texttt{bench\_dwadmm.py} 每次迭代前后 \texttt{torch.\allowbreak{}cuda.\allowbreak{}synchronize()}（含 CPU 调度与同步的端到端墙钟）。两者数值不能直接横向相减解释。
+  \item \textbf{排除冷启动 JIT 编译与 Graph 捕获}：Triton 首次编译、KeOps 首次编译和 \fn{torch.compile}（捕获耗时约 4.6–4.9 s）只在第一次调用发生，微基准 warmup 必须跑到编译完成后再计时；端到端 \texttt{total\_s} 则包含这些一次性初始化成本，对比两个端到端时间时要看它们是否都跑了足够的步数摊薄编译成本。
+  \item \textbf{核对精度参数一致性}：比较 Flash 与 KeOps 时确认两边输入 dtype（\src{bench_kernels.py} 的 \fn{--keops} 分支固定用 FP32 输入）和 \fn{gamma}（微基准默认 \fn{1/(2d)}，正式数据自动估计 \fn{1/sig2}）一致。
+  \item \textbf{排除周期验证时间的混入}：开启 \fn{--validate-during-fit} 且 \fn{--verbose_freq > 0} 时，\fn{ms_per_outer} 会混入验证耗时；纯训练速度比较应使用 \fn{--verbose_freq 0} 或读取 \fn{fit_history[-1].train_time}（已扣除累计 \fn{eval_time}）。
+  \item \textbf{计时运行保持 \fn{--collect-stats} 与 \fn{--admm_verbose} 关闭}：前者会在求解器热路径插入额外 \fn{.item()} 同步与矩阵乘，后者引入频繁 stdout 打印，都会改变被测性能；二者适合在单独的诊断运行中开启。
+  \item \textbf{nsys 和 torch profiler 分开进程采集}：避免 CUPTI 多订阅冲突导致 nsys 导出失败或 kernel 时长被插桩放大（已有记录中 torch profiler 的 wall 7.06 ms/step 相比干净 nsys 的 5.70 ms/step 高出 20\% 以上插桩开销）。
+  \item \textbf{显存数字分 \fn{allocated} 和 \fn{reserved}}：\fn{reserved} 包含缓存分配器留作复用的空闲池，总是大于 \fn{allocated}；两者都是 PyTorch 视角的字节数（不含驱动上下文和 cuBLAS workspace 固定开销的整卡 \fn{nvidia-smi} 占用）。
+  \item \textbf{按表 \ref{tab:nvt-labels} 解读 profiler 标签内容}：Flash 下 \fn{2_CROSS_TERM} 标签内没有 Triton cross kernel；RFF 下 Gram 和 cross 都在 \fn{1_K_BB} 标签内完成——标签名对应代码块边界而非物理算子边界。
+  \item \textbf{记录中位数与环境状态}：消费级 GPU（如 RTX 4090）没有固定锁定频率时，温度、功耗墙和同机其他任务会让 kernel 中位延迟在 $1.66\sim1.89\ \text{ms}$ 间浮动；对比实验最好同进程交替跑、固定 warmup 次数，并在 JSON 里保留 \texttt{commit, command, config} 溯源字段以便日后核对。
+\end{enumerate}
+
+正文到此完成了从问题定义、算法演进、Infra 设计到模块实现与实测验证的闭环。三个附录分别整理 GPU 硬件与执行模型基础（附录 \ref{app:gpu}）、代码公式与恒等式速查（附录 \ref{app:cheatsheet}）以及复现命令、行号索引与参考文献（附录 \ref{app:reference}）。

@@ -1,0 +1,192 @@
+\chapter{工程速查：索引、命令与参考文献}
+\label{app:reference}
+
+\section{常用运行与复现命令}
+以下命令来自 \src{README.md} 与 \src{benchmarks/}，在 \src{joker-v2} 仓库根目录下执行（先确保 \src{src/static_config.py} 的 \fn{DATA_DIR} 指向你的数据集根目录）：
+
+\begin{lstlisting}[style=bashcode, caption={模型训练主入口复现命令}, label={lst:run-cmds}]
+# 1. Exact MSD KRR (10,000 outer steps, BF16 storage, Cholesky block solve)
+CUDA_VISIBLE_DEVICES=0 uv run python src/experiments.py \
+  --dataset msd --criterion mse --c 1 --kernel rbf --n_rff -1 \
+  --blksz 2048 --data_blksz 2048 --max_iter 10000 \
+  --verbose_freq 0 --precision-schedule bf16 --seed 42 \
+  --output reports/msd_krr.json
+
+# 2. Exact MSD Huber (delta = 1.5, production cg_steps=10 by default)
+CUDA_VISIBLE_DEVICES=0 uv run python src/experiments.py \
+  --dataset msd --criterion huber --delta_huber 1.5 --c 1 \
+  --kernel rbf --n_rff -1 --blksz 2048 --data_blksz 2048 \
+  --max_iter 10000 --verbose_freq 0 --precision-schedule bf16 \
+  --seed 42 --output reports/msd_huber.json
+
+# 3. SUSY with Laplace RFF (M = 100,000)
+uv run python src/experiments.py \
+  --dataset susy --criterion svm --c 4 --kernel lap --n_rff 100000 \
+  --blksz 2048 --data_blksz 2048 --max_iter 2000 --admm_iter 5 \
+  --verbose_freq 500 --seed 42 --output reports/susy_svm_lap.json
+
+# 4. Out-of-core CIFAR-5M RFF (15,000 steps, async prefetch)
+CUDA_VISIBLE_DEVICES=0 uv run python src/experiments.py \
+  --dataset cifar5m --criterion svm --c 8 --kernel lap --n_rff 100000 \
+  --blksz 2048 --data_blksz 2048 --eval_blksz 4096 --max_iter 15000 \
+  --verbose_freq 1000 --validate-during-fit --final-primal-dual \
+  --incore auto --prefetch-mode async --m-chunk 16384 \
+  --psi-cache-cap-mib 1024 --rff-projection-precision fp32 --seed 42 \
+  --output reports/cifar5m_svm_lap_rff100k_15000.json
+
+# 5. High-precision FP64 verification (dense, eager, KKT stop)
+CUDA_VISIBLE_DEVICES=0 uv run python src/experiments.py \
+  --dataset msd --criterion huber --delta_huber 1.5 --c 1 \
+  --kernel rbf --n_rff -1 --blksz 512 --max_iter 100 \
+  --dtype float64 --kernel-backend dense --stop-mode kkt --rbound 1e8 \
+  --no-use-graph --no-compile-pcg --verbose_freq 0
+\end{lstlisting}
+
+\begin{lstlisting}[style=bashcode, caption={微基准、精度检查、profiler 与测试命令}, label={lst:bench-cmds}]
+# Kernel microbenchmark and DW-ADMM microbenchmark (micro uses cg-steps=8)
+uv run python benchmarks/bench_kernels.py \
+  --kernel rbf --n 510000 --d 90 --b 2048 --dtype bf16
+uv run python benchmarks/bench_kernels.py \
+  --kernel rbf --n 510000 --d 90 --b 2048 --dtype bf16 --keops
+uv run python benchmarks/bench_dwadmm.py \
+  --b 2048 --m 1 --cg-steps 8 --window 4 --compile-pcg
+
+# Accuracy checks against FP64 references
+uv run python benchmarks/check_kernels_accuracy.py --msd --n 512 --rows 64 --d 90
+uv run python benchmarks/check_rff_accuracy.py --kernel lap
+
+# Steady-state profiling scripts
+uv run python benchmarks/profile_outer.py \
+  --criterion huber --delta 1.5 --cg-steps 10 --mode torch \
+  --output reports/msd_huber_profile_torch.json
+# Nsight Systems capture (analyze with analyze_nsys.py on exported sqlite):
+# nsys profile -o reports/msd_prof python benchmarks/profile_outer.py \
+#   --criterion huber --delta 1.5 --cg-steps 10 --mode nsys
+uv run python benchmarks/analyze_nsys.py reports/<export>.sqlite \
+  --range STEADY_STATE_25 --output reports/msd_nsys_analysis.json
+uv run python benchmarks/profile_rff.py --mode both --steps 25 \
+  --measure-eval --output reports/cifar_rff_profile.json
+
+# Run test suite
+uv run pytest -q
+# Collect test count without executing (fast, CPU safe)
+.venv/bin/python -m pytest --collect-only -q
+\end{lstlisting}
+
+编译本报告本身的方法见 \src{report/README.md}（直接运行 \texttt{bash report/build.sh}，本机使用 Tectonic 自动处理宏包与中文字体；在有完整 TeX Live 的机器上也可用 \fn{latexmk -xelatex} 编译 \src{main.tex}）。
+
+\section{关键源码文件与函数行号索引}
+下表给出 commit \fn{d8fecfd} 下 \src{src/} 各核心文件的总行数和主要类/函数定义行号（便于跳转到对应位置，正文各章有更细致的方法级行号）：
+
+\begin{longtable}{L{3.5cm}r L{8.2cm}}
+\caption{\src{src/} 主要文件与核心类/函数行号速查（已用脚本核对行号）}\\
+\toprule
+文件（相对 \src{src/}） & 总行数 & 核心类与函数（名称@行号） \\
+\midrule
+\endfirsthead
+\toprule
+文件（相对 \src{src/}） & 总行数 & 核心类与函数（名称@行号） \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\src{joker.py} & 622 &
+\fn{_auto_incore@24}；\fn{Joker@32}（\fn{__init__@33}, \fn{gram@145}, \fn{kgrad@156}, \fn{predict@166}, \fn{predict_blk@179}, \fn{fit@199}, \fn{validation@283}, \texttt{eval\_\allowbreak{}primal\_\allowbreak{}dual@293}, \fn{_gather_sv@310}, \fn{_update_beta@335}, \fn{_update_model@353}, \fn{_fit_one_block@373}）；\fn{InexactJoker@431}（\fn{__init__@432}, \fn{predict@502}, \texttt{\_\allowbreak{}prediction\_\allowbreak{}batches@507}, \fn{fit@532}, \texttt{\_\allowbreak{}next\_\allowbreak{}opt\_\allowbreak{}block@553}, \fn{gram@573}, \fn{kgrad@583}, \fn{_update_beta@600}, \texttt{eval\_\allowbreak{}primal\_\allowbreak{}dual@612}） \\
+\src{kernels/triton_dot.py} & 106 &
+\texttt{\_\allowbreak{}flash\_\allowbreak{}dot\_\allowbreak{}matvec\_\allowbreak{}kernel@7}（唯一 Triton kernel，34 参数） \\
+\src{kernels/flash.py} & 324 &
+\texttt{FlashDotKernelBackend@10}（\fn{__init__@11}, \fn{_kernel_type@46}, \fn{_stats@66}, \fn{_pad@76}, \fn{init_training@85}, \fn{_get_buffer@109}, \fn{auto_split@124}, \fn{_launch@132}, \fn{block_cross@190}, \fn{block_update@218}, \fn{kernel_matvec@245}, \fn{dense_block@293}, \texttt{switch\_\allowbreak{}precision@305}）；\texttt{FlashRBFBackend@322} \\
+\src{kernels/kernel.py} & 414 &
+\fn{_get_d2_matrix@14}；\texttt{KernelMatvecOperator@38}；\fn{KernelBase@61}（\fn{kernel_matvec@87}, \fn{_check_keops@71}）；\fn{KeRBF@116}, \fn{KeLinear@159}, \fn{KePoly@175}, \fn{KeSigmoid@189}, \fn{KeStudenT@204}（别名 \fn{KeStudentT@390}）, \fn{KeLaplace@236}, \fn{KeMatern12@281}, \fn{KeMatern32@320}, \fn{KeArcCos@361}；\fn{make_kernel@393} \\
+\src{kernels/rff.py} & 182 &
+\texttt{ChunkedRFFBackend@8}（\fn{__init__@9}, \fn{_project_chunk@80}, \texttt{\_\allowbreak{}gram\_\allowbreak{}accumulate@88}, \fn{forward_train@92}, \fn{forward@122}, \fn{update_theta@141}, \fn{map@167}） \\
+\src{kernels/fastfood.py} & 70 &
+\fn{_fwht_torch@11}；\fn{Fastfood@27}（\fn{_fwht@48}, \fn{do_fastfood@53}, \texttt{apply\_\allowbreak{}feature\_\allowbreak{}map@68}） \\
+\src{criterion/collections.py} & 188 &
+\fn{DualCriterion@8}；\fn{LogLoss@46}；\fn{SquaredHinge@94}；\texttt{MeanSquareError@126}；\fn{Huber@142}；\fn{EpsInsensitive@164} \\
+\src{optim/admm.py} & 151 &
+\texttt{\_\allowbreak{}materialize\_\allowbreak{}gram@16}；\texttt{solve\_\allowbreak{}unconstrained\_\allowbreak{}cholesky@27}；\texttt{SuperADMMOptimizer@36}（\fn{_quadratic_rhs@70}, \texttt{\_\allowbreak{}block\_\allowbreak{}objective@74}, \fn{minimize@81}） \\
+\src{optim/superadmm_qp.py} & 733 &
+\fn{pcg_single@48}, \fn{pcg_batch@97}；\texttt{SuperADMMConfig@148}；\texttt{SuperADMMResult@178}；\fn{_initial_point@212}；\fn{_fixed_pcg@237}；\texttt{compute\_\allowbreak{}eps\_\allowbreak{}cert@263}；\fn{_solve_eager@307}；\fn{GraphedDWADMM@430}（\fn{solve@500}）；\texttt{solve\_\allowbreak{}cholesky\_\allowbreak{}box\_\allowbreak{}qp@585}；\texttt{superadmm\_\allowbreak{}box\_\allowbreak{}qp@657} \\
+\src{data/blk.py} & 88 &
+\fn{data_to_blocks@8}；\fn{Block@16}；\fn{NormalBlocks@41}；\texttt{OptimizationBlocks@78} \\
+\src{data/prefetch.py} & 297 &
+\fn{BlockRequest@11}, \fn{PrefetchBatch@23}, \fn{_Handle@51}；\texttt{AsyncBlockPrefetcher@62}（\fn{_worker_main@109}, \fn{_reclaim@130}, \fn{submit@143}, \fn{_await_staging@172}, \fn{activate@189}, \fn{acquire@227}, \fn{release@248}, \fn{iter_batches@257}, \fn{close@282}） \\
+\src{task/task.py} & 277 &
+\fn{make_task@13}, \texttt{FeatureNormalization@27}；\fn{MillionSong@38}, \fn{Susy@80}, \fn{Higgs@119}, \fn{Cifar5M@158}, \fn{HouseElec@235} \\
+\src{run_config.py} & 167 &
+\fn{_parse_incore@14}；\fn{RuntimeConfig@24}（\fn{_add_arguments@39}, \fn{get_kernel@126}, \fn{model_kwargs@137}, \fn{summary@161}） \\
+\src{experiments.py} & 151 &
+\fn{_json_value@16}；\fn{main@28} \\
+\src{static_config.py} & 4 &
+\fn{DATA_DIR}、\fn{MACHINE_NAME} 常量 \\
+\end{longtable}
+
+\section{核心符号与代码变量一页对照}
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabularx}{\linewidth}{L{3.0cm}L{4.8cm}Y}
+\toprule
+符号/变量 & 形状与类型 & 含义 \\
+\midrule
+$N, d, M, b$ & 整数标量 & 训练样本数、原始特征维数、RFF 特征维数 $M$（默认 $10^5$）、优化块宽 $b$（默认 2048） \\
+$n, m$（QP 求解器内） & 整数标量 & QP 矩阵行数 $n = b$（尾块例外），右端目标列数 $m = n_{\text{target}}$（单目标 1，CIFAR OvR 10） \\
+\fn{d_pad}, \fn{D_CHUNKS} & 整数常量 & 坐标零填充后的宽度（$d=90$ 时为 96），特征块数 \fn{d_pad//32}（为 3） \\
+\fn{split}, \fn{SPLIT_N} & 整数常量 & 列维（样本维 $N$）切分份数，cross 方向自动算为 16，update 方向常为 1 \\
+\fn{alpha} & $(N, m)$ FP32 & 模型对偶系数矩阵（\fn{self.alpha}），主权重状态 \\
+\fn{beta}（\fn{Joker}） & $(N, m)$ FP32 & 全局状态缓存 $\Kmat\alpha$ \\
+\fn{beta}（\fn{InexactJoker}） & $(M, m)$ FP32 & 特征空间权重 $\thv_{\text{feat}} = \Psimat^\top\alpha$（代码里也叫 \fn{theta} 参数名） \\
+\fn{K_blk} / \fn{K_BB} & $(b, b)$ FP32 & 当前块精确（或 RFF Gram）稠密核矩阵；Flash 下严格关 TF32 计算 \\
+\fn{K_grad_rest} & $(b, m)$ FP32 & 块外交叉线性项 $\beta_B - \Kmat_{BB}\alpha_B$（Flash）或 \fn{_rff_cross} $- \Kmat_{BB}\alpha_B$（RFF） \\
+\fn{Y}, \fn{hessian} & $(b, m)$ FP32 & QP 线性项常数右端 $h\alpha - \text{grad\_f} - K_{\text{grad\_rest}}$，对角 Hessian $h$ \\
+\fn{X}, \fn{Z}, \fn{Ydual}, \fn{R} & $(b, m)$ FP32 & ADMM 未投影变量、投影可行副本、未缩放拉格朗日乘子、逐元素惩罚系数 \\
+\fn{Qdiag}, \fn{inv_diag} & $(b, m)$ FP32 & 线性系统对角 $\diag(\Kmat_{BB}) + h$（加 \fn{shift} 前），PCG 预条件逆对角 $1/(\fn{Qdiag}+\text{shift})$ \\
+\fn{phase}, \fn{psi_cache} & $(r, w)$ FP32 / $(b, M)$ BF16 & RFF 当前 m-chunk 的 \fn{cos} 后特征工作缓冲，与全块 BF16 缓存特征矩阵 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{thebibliography}{9}
+\addcontentsline{toc}{chapter}{参考文献}
+
+\bibitem{zhang2025joker}
+Junhong Zhang and Zhihui Lai.
+\newblock \emph{Joker: Joint Optimization Framework for Lightweight Kernel Machines}.
+\newblock In \emph{Proceedings of the 42nd International Conference on Machine Learning (ICML)}, PMLR 267:75297--75313, 2025. 预印本见 arXiv:2505.17765；代码仓库 \src{joker-paper}。
+
+\bibitem{verheijen2025superadmm}
+P. C. N. Verheijen, D. Goswami, and M. Lazar.
+\newblock \emph{SuperADMM: Solving Quadratic Programs Faster with Dynamic Weighting ADMM}.
+\newblock arXiv:2506.11608, 2025.（DW-ADMM / Dynamic-Weighting ADMM 算法出处。）
+
+\bibitem{le2013fastfood}
+Quoc Le, Tamás Sarlós, and Alex Smola.
+\newblock \emph{Fastfood: Computing Hilbert Space Expansions in Loglinear Time}.
+\newblock In \emph{Proceedings of ICML}, 2013.（Fastfood 随机特征方法出处，对应 \src{src/kernels/fastfood.py}。）
+
+\bibitem{rahimi2007rff}
+Ali Rahimi and Benjamin Recht.
+\newblock \emph{Random Features for Large-Scale Kernel Machines}.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2007.（RFF 随机傅里叶特征方法出处。）
+
+\bibitem{charlier2021keops}
+Benjamin Charlier, Jean Feydy, Joan Alexis Glaunès, François-David Collin, and Ghislain Durif.
+\newblock \emph{Kernel Operations on the GPU, with Autodiff, without Memory Overflows}.
+\newblock Journal of Machine Learning Research (JMLR) 22(74), 2021.（PyKeOps 库原理出处。）
+
+\bibitem{paszke2019pytorch}
+Adam Paszke et al.
+\newblock \emph{PyTorch: An Imperative Style, High-Performance Deep Learning Library}.
+\newblock In \emph{NeurIPS}, 2019.（本项目所用 \fn{torch.compile}、CUDA Graph、cuBLAS/cuSOLVER 接口所在深度学习框架。）
+
+\bibitem{tillet2019triton}
+Philippe Tillet, H. T. Kung, and David Cox.
+\newblock \emph{Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations}.
+\newblock In \emph{Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine Learning and Programming Languages (MAPL)}, 2019.（Triton 语言与分块编译模型。）
+\bibitem{scholkopf2002learning}
+Bernhard Schölkopf and Alexander J. Smola.
+\newblock \emph{Learning with Kernels: Support Vector Machines, Regularization, Optimization, and Beyond}.
+\newblock MIT Press, 2002.（RKHS 再生性质与表示定理的标准参考。）
+
+\end{thebibliography}

@@ -1,0 +1,292 @@
+\chapter{数据分块与异步预取实现：\fn{src/data/}}
+\label{ch:data-prefetch}
+
+\src{src/data/} 目录下有三个 Python 文件：\texttt{\_\_init\_\_.py}（3 行，执行 \fn{from .blk import *} 并把 \texttt{\_\_all\_\_} 设为 \texttt{["Block", "NormalBlocks", "OptimizationBlocks"]}，注意 \texttt{data\_to\_blocks} 不在 \texttt{\_\_all\_\_} 里但外部都从 \fn{data.blk} 直接导入它）、\fn{blk.py}（88 行，分块视图与选块器）和 \fn{prefetch.py}（297 行，异步双缓冲预取器）。第 \ref{ch:joker-core} 章的外层循环从 \fn{opt_blocks} 或预取器队列取得 \fn{block} 后，直接读取 \fn{block.data} 和 \fn{block.label}。对 in-core 数据，块只是大矩阵的一段连续视图，零拷贝即可获得；对 45.8 GiB 的 out-of-core 数据，造出这块驻留 GPU 的数据并保证它在使用前已传完、在使用期间不被覆盖，则由 \fn{prefetch.py} 的双缓冲与事件机制完成。第 \ref{sec:ooc-infra} 节给出了流水线的总体时序，本章逐段核对 \fn{blk.py} 与 \fn{prefetch.py} 的实现。
+
+\section{分块模块 \fn{src/data/blk.py}}
+
+\subsection{\texttt{data\_to\_blocks} 与 \fn{Block}（第 8--38 行）}
+工厂函数 \texttt{data\_\allowbreak{}to\_\allowbreak{}blocks(x, y, blksz, blk\_\allowbreak{}type="normal")}：当 \texttt{blk\_type == "normal"} 返回 \texttt{NormalBlocks(x, y, blksz)}；等于 \fn{"optim"} 返回 \texttt{OptimizationBlocks(x, y, blksz)}；其他值抛 \fn{RuntimeError}。注意是精确字符串比较，大小写敏感。
+
+\fn{Block} 类代表一段连续样本区间（不是单独存数据，而是持有大矩阵的引用和区间坐标）：
+\begin{lstlisting}
+class Block:
+    def __init__(self, data_store, label_store, blk_ind_start, blk_size):
+        self.data_store  = data_store
+        self.label_store = label_store
+        self.start_ind  = blk_ind_start
+        self.blk_size = blk_size
+        self.device   = data_store.device
+        self._blk_ind = torch.arange(
+            blk_ind_start, blk_ind_start + blk_size,
+            device=data_store.device, dtype=torch.long,
+        )
+
+    @property
+    def data(self):
+        return self.data_store.narrow(0, self.start_ind, self.blk_size)
+
+    @property
+    def label(self):
+        return self.label_store.narrow(0, self.start_ind, self.blk_size)
+\end{lstlisting}
+
+\begin{itemize}
+  \item 构造时传入共享的底层张量 \texttt{data\_store}（全体样本特征）和 \texttt{label\_store}（全体标签），以及本块起始下标 \texttt{start\_ind} 和行数 \texttt{blk\_size}。记录 \texttt{self.device = data\_\allowbreak{}store.device}。
+  \item 预存 \texttt{self.\_\allowbreak{}blk\_\allowbreak{}ind = torch.arange(start, start+size, device=data\_\allowbreak{}store.device, dtype=torch.long)}：提前算好这一块在原始张量里的整数下标张量（放在与数据相同的设备上），用于 \texttt{predict\_blk} 里 \texttt{prediction[block.blk\_\allowbreak{}ind] = ...} 这样的按索引写回——比每次访问属性时现造一个 CPU \fn{arange} 的旧版做法快得多。
+  \item \fn{data} 和 \fn{label} 都是 \fn{@property}：每次访问调用 \texttt{data\_\allowbreak{}store.narrow(0, start\_\allowbreak{}ind, blk\_\allowbreak{}size)}。\fn{narrow} 返回的是原张量的\textbf{零拷贝连续切片视图}——不分配新内存，只返回一个记录了偏移量、形状和步长的 Tensor 元数据对象（微秒级 Python 操作），所以 \texttt{data.is\_contiguous()} 仍为 \fn{True}（对第 0 维连续切行不改变行内连续性），且 stride 与底层存储一致。
+\end{itemize}
+
+\subsection{\fn{NormalBlocks}（第 41--76 行）}
+\begin{itemize}
+  \item 构造器 \texttt{\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(data, label, blk\_\allowbreak{}size)}：若 \texttt{blk\_size < 0} 抛 \fn{RuntimeError}（注意若 \texttt{blk\_size == 0} 第 48 行 \texttt{math.\allowbreak{}ceil(data.\allowbreak{}size(0)/0)} 会抛 \fn{ZeroDivisionError}，只是校验写得略松，正常 \fn{blksz} 都是正整数）。\texttt{num\_\allowbreak{}blocks = math.ceil(data.size(0) / blk\_\allowbreak{}size)}（用浮点除法后向上取整——当样本数极大接近 $2^{53}$ 时浮点精度才有理论问题，百万级样本完全精确）。
+  \item 循环 \texttt{idx in range(num\_\allowbreak{}blocks)} 建块：\texttt{blk\_\allowbreak{}ind\_\allowbreak{}start = idx * block\_\allowbreak{}size}，实际行数 \texttt{blk\_\allowbreak{}size = min(self.block\_\allowbreak{}size, data.size(0) - blk\_\allowbreak{}ind\_\allowbreak{}start)}——注意第 53 行把局部变量 \texttt{blk\_size} 覆盖成了尾块的实际大小，下一轮循环第 52 行计算起始下标用的是 \texttt{self.block\_size}（实例属性，始终是配置的名义块宽），所以尾块变短不会导致后续块起点错位（尾块本来就是最后一块，后面也没有循环了）。每个 \fn{Block} 存入 \texttt{self.block\_list}。
+  \item \texttt{self.index\_\allowbreak{}list = list(range(self.num\_\allowbreak{}blocks))}，游标 \texttt{self.cylic\_idx = -1}（拼写少了一个 l）。
+  \item 容器协议：\fn{shuffle()} 调 \texttt{random.shuffle(self.index\_\allowbreak{}list)} 打乱下标列表；\texttt{\_\_getitem\_\_(idx)} 返回 \texttt{self.block\_list[idx]}；\texttt{\_\_len\_\_} 返回 \texttt{num\_blocks}；\texttt{\_\_iter\_\_} 遍历 \texttt{self.index\_list} 逐个 \fn{yield self[i]}（所以迭代器按 \texttt{index\_list} 顺序产块，默认未打乱时就是 $0,1,2,\dots$）。
+  \item \fn{next()}：先把 \texttt{cylic\_idx} 加 1 并对 \texttt{num\_blocks} 取模（初始 \fn{-1}，第一次调用加 1 变 0，随后触发 \texttt{if cylic\_\allowbreak{}idx == 0: self.shuffle()}！），然后返回 \texttt{self[self.cylic\_idx]}。前面第 \ref{ch:joker-core} 章已经指出过：因为返回的是 \texttt{self[self.cylic\_idx]} 即 \texttt{block\_\allowbreak{}list[cylic\_\allowbreak{}idx]}，\fn{shuffle()} 只改了不被这里使用的 \texttt{index\_list}，所以实际效果就是固定顺序循环。
+\end{itemize}
+
+\subsection{\fn{OptimizationBlocks}（第 78--88 行）}
+继承 \fn{NormalBlocks}，构造器调 \texttt{super().\_\_init\_\_} 后生成等概率权重列表 \texttt{self.prob\_\allowbreak{}list = [1.0 / self.num\_\allowbreak{}blocks for \_\allowbreak{} in range(self.num\_\allowbreak{}blocks)]}（注释说明当前只支持均匀分布，留作未来按梯度加权选块的接口）。方法 \texttt{random\_pick()} 调用 Python 标准库 \texttt{random.choices(self.block\_\allowbreak{}list, weights=self.prob\_\allowbreak{}list, k=1)[0]}——从 \texttt{block\_list} 里按 \fn{weights} 有放回抽 1 个元素并取出列表第 0 个元素（\fn{random.choices} 总是返回长度为 \fn{k} 的列表，所以要取 \fn{[0]}；\fn{random.choices} 每次都要算累积权重分布，对于 $N/b \approx 227$ 个块的列表开销在微秒级）。随机性来自全局 \fn{random} 模块，种子在 \texttt{Joker.\_\_init\_\_} 里设定。
+
+\section{异步预取模块 \fn{src/data/prefetch.py}}
+
+文件开头的导入（第 1--7 行）：\fn{queue}, \fn{threading}, \fn{deque}（从 \fn{collections} 导入，但本文件里其实没用到 \fn{deque}，\fn{deque} 是在 \fn{joker.py} 里用的；本文件的 \texttt{iter\_batches} 里用了 \texttt{from collections import deque}——看源码第 3 行确实顶部导入了 \fn{deque} 且第 259 行 \fn{pending = deque()} 用到了它），以及 \fn{dataclass}, \fn{Any, Optional} 和 \fn{torch}。
+
+\subsection{数据结构：\fn{BlockRequest}、\fn{PrefetchBatch}、\texttt{\_Handle}（第 10--59 行）}
+\begin{itemize}
+  \item \fn{BlockRequest}（\texttt{@dataclass(frozen=True)} 不可变数据类）：字段 \fn{start: int}、\fn{size: int}、可选 \texttt{indices: Optional[torch.\allowbreak{}Tensor] = None}、\texttt{payload: Any = None}（可以挂一个原始 \fn{Block} 对象上去，方便取标签）。类方法 \texttt{from\_\allowbreak{}block(cls, block)} 返回 \texttt{cls(block.start\_\allowbreak{}ind, block.blk\_\allowbreak{}size, payload=block)}——把块的连续区间 \texttt{(start\_\allowbreak{}ind, blk\_\allowbreak{}size)} 抽出来并把原块存进 \fn{payload}。\fn{frozen=True} 保证请求一旦创建其区间和下标不可被后台线程或调用方改动。
+  \item \fn{PrefetchBatch}（可变 dataclass）：这是真正返回给训练循环 \texttt{\_fit\_one\_block} 使用的对象，字段为 \fn{data}（GPU 张量视图）、\fn{request}（对应的 \fn{BlockRequest}）、\fn{slot}（占用的是哪个 GPU 缓冲槽位，0 或 1）和私有字段 \texttt{\_handle}（默认 \fn{None}）。它用五个 property 把自己伪装成普通 \fn{Block} 接口：\fn{payload}（返回 \fn{request.payload}）、\texttt{start\_ind}（返回 \fn{request.start}）、\texttt{blk\_size}（返回 \fn{request.size}）、\fn{label}（返回 \fn{self.payload.label}）、\texttt{blk\_ind}（返回 \texttt{self.payload.blk\_ind}）。
+    注意 \fn{PrefetchBatch} 中数据与标签的来源不同：\fn{PrefetchBatch.data} 是预取器缓冲 \fn{gpu[slot]} 的数据，而 \fn{label} 是从 \fn{payload.label} 取的——\fn{payload} 是原始 CPU 或 GPU 块（在 \fn{Joker} 里 \texttt{opt\_blocks} 是用 \fn{self.x, self.y} 构造的；out-of-core 时 \fn{self.y} 已经在 GPU 上，所以 \fn{payload.label} 直接就是 GPU 上的 \fn{narrow} 切片，无需再搬一次标签！）。而在基类 \texttt{\_fit\_one\_block} 里执行 \texttt{label = block.\allowbreak{}label.\allowbreak{}to(self.\allowbreak{}device, dtype=self.\allowbreak{}dtype)} 时，对已在 GPU 上的张量 \fn{.to} 直接返回原视图零拷贝。
+  \item \texttt{\_Handle}（内部 dataclass）：预取器跟踪一个请求全生命周期的句柄。字段有 \fn{request}, \fn{slot}，三个布尔/异常状态位 \fn{staged=False}（CPU 数据是否已拷进 pinned 缓冲）、\fn{launched=False}（H2D 是否已提交到流上）、\texttt{error: Optional[BaseException] = None}（后台拷贝异常），以及四个 event 指针 \texttt{h2d\_done}, \texttt{h2d\_start}, \texttt{compute\_done}（均初始 \fn{None}）。
+\end{itemize}
+
+\subsection{\texttt{AsyncBlockPrefetcher.\_\_init\_\_}（第 63--107 行）}
+\begin{lstlisting}
+if x.device.type != "cpu":
+    raise ValueError("AsyncBlockPrefetcher expects a CPU source tensor")
+if not x.is_contiguous():
+    raise ValueError("AsyncBlockPrefetcher expects contiguous input")
+if x.is_pinned():
+    raise ValueError("Pin only block staging buffers, not the full source tensor")
+if mode not in ("async", "sync"):
+    raise ValueError(f"Unsupported prefetch mode: {mode}")
+\end{lstlisting}
+四道前置校验缺一不可：源张量必须在 CPU、必须内存连续（\fn{narrow} 出来的连续块没问题，跨步切片会报错，确保底层拷贝地址规整）、\textbf{源张量本身不能是 pinned}（强制只 pin 小中转槽位）、模式只能是 \fn{"async"} 或 \fn{"sync"}。
+
+随后保存 \fn{self.x}、\texttt{self.block\_size}、\fn{self.device}、\fn{self.mode}、\fn{self.profile}；设置两条流：\texttt{self.compute\_\allowbreak{}stream = torch.cuda.current\_\allowbreak{}stream(self.device)}（主计算流），\texttt{self.copy\_\allowbreak{}stream = torch.cuda.Stream(self.device) if mode == "async" else self.compute\_\allowbreak{}stream}（只有异步模式才新建独立拷贝流，同步模式直接复用计算流——所以同步模式下所有拷贝都排在计算任务后面串行执行）。
+
+分配核心缓冲：
+\begin{lstlisting}
+shape = (2, self.block_size, *x.shape[1:])
+self.host = torch.empty(shape, dtype=x.dtype, pin_memory=True)
+self.gpu = torch.empty(shape, dtype=x.dtype, device=self.device)
+\end{lstlisting}
+这里 \fn{shape} 用 \texttt{(2, block\_\allowbreak{}size, *x.shape[1:])} 拼接——支持任意二维以上源张量！对于二维特征矩阵 \fn{x} 形状 $(N, d)$，\fn{shape} 就是 $(2, b, d)$；如果输入是三维图像张量（理论上也支持），会把最后几维原样拼上，槽位视图 \texttt{self.gpu[slot, :size]} 的形状就是 $(size, \dots, d)$。分配两块 \fn{host}（pin\_memory=True，锁页内存）和两块 \fn{gpu}（显存）。以 CIFAR $b=2048, d=3072$ FP32 算，单槽 $24\ \text{MiB}$，\fn{host} 共 48 MiB 锁页内存，\fn{gpu} 共 48 MiB 显存。
+
+同步与队列状态结构（第 89--100 行）：
+\begin{itemize}
+  \item \texttt{self.\_\allowbreak{}tasks = queue.SimpleQueue()}、\texttt{self.\_\allowbreak{}results = queue.SimpleQueue()}：Python 标准库提供的无锁高性能简单队列（线程安全），\texttt{\_tasks} 给 worker 线程派发任务，\texttt{\_results} 把完成 staging 的 handle 传回主线程。
+  \item \texttt{self.\_staged = \{\}}：辅助字典，处理结果乱序到达的情况（下面 \texttt{\_await\_staging} 细讲）。
+  \item \texttt{self.\_\allowbreak{}free\_\allowbreak{}slots = [0, 1]}：当前空闲可用的槽位列表（顺序有意义：先弹前面的槽，下标小的先用）。
+  \item \texttt{self.\_\allowbreak{}copy\_\allowbreak{}pending = \{\}}：字典，key 为槽位号 \fn{slot}，value 为该槽位最近一次 H2D 的完成 event（\texttt{h2d\_done}）——记录“哪些槽位的 \fn{host} 内存可能还在被 DMA 读取、尚不能交给 CPU 重写”。
+  \item \texttt{self.\_\allowbreak{}slot\_\allowbreak{}compute\_\allowbreak{}done = [None, None]}：长度为 2 的列表，记录每个 GPU 槽位上次被 \fn{release} 时在 \texttt{compute\_stream} 上记录的完成 event（保护 GPU 缓冲不被新 H2D 提前覆盖）。
+  \item \texttt{self.\_\allowbreak{}slot\_\allowbreak{}active = [None, None]}：长度为 2 的列表，记录每个槽位当前正借给哪个 handle 使用（\fn{None} 表示未被激活占用）。
+  \item \texttt{self.\_closed = False}、\texttt{self.\_worker = None}；统计列表 \texttt{self.wait\_\allowbreak{}samples = []}, \texttt{self.h2d\_\allowbreak{}samples = []}，累计浮点 \texttt{self.cpu\_\allowbreak{}staging\_\allowbreak{}stall\_\allowbreak{}s = 0.0}。
+  \item 若是 async 模式，创建并立即启动 daemon 线程：\texttt{threading.Thread(target=self.\_\allowbreak{}worker\_\allowbreak{}main, name="joker-block-staging", daemon=True)}。daemon 属性意味着万一主程序异常退出且没调 \fn{close}，Python 解释器退出时该守护线程也会被强制结束（不会挂住进程退出）。同步模式 \texttt{self.\_worker} 保持 \fn{None}。
+\end{itemize}
+
+\subsection{后台工作循环 \texttt{\_worker\_main} 与槽位回收 \texttt{\_reclaim}（第 109--141 行）}
+\texttt{\_worker\_main} 是一个永久循环：
+\begin{lstlisting}
+while True:
+    item = self._tasks.get()          # 阻塞式取任务（没任务时线程在此挂起不占 CPU）
+    if item is None:
+        return                        # 收到停止哨兵 None 后干净退出线程
+    handle = item
+    request = handle.request
+    try:
+        out = self.host[handle.slot, : request.size]
+        if request.indices is None:
+            out.copy_(self.x.narrow(0, request.start, request.size))
+        else:
+            indices = request.indices
+            if indices.device.type != "cpu" or indices.dtype != torch.long:
+                raise ValueError("Prefetch indices must be a CPU int64 tensor")
+            torch.index_select(self.x, 0, indices, out=out)
+    except BaseException as exc:
+        handle.error = exc
+    handle.staged = True
+    self._results.put(handle)
+\end{lstlisting}
+注意它如何支持两种拷贝模式：当 \texttt{request.\allowbreak{}indices is None} 时按连续区间 \fn{narrow} 拷；否则按请求给定的下标张量做 \texttt{torch.index\_\allowbreak{}select(self.x, 0, indices, out=out)} 直接写进 \fn{out} 视图（校验下标必须是 CPU \fn{long}/int64 张量）。无论是哪种模式，\fn{out} 都是 \texttt{self.\allowbreak{}host[slot, :request.\allowbreak{}size]} 的视图——worker 直接把源数据写进 pinned 内存对应槽位。捕获 \fn{BaseException}（连非 Exception 的 KeyboardInterrupt 类型基类都兜住，防止 worker 静默死循环）后记录到 \fn{handle.error}，但无论成功失败都把 \texttt{handle.staged = True} 并放入 \texttt{\_results} 队列通知主线程。
+
+\texttt{\_\allowbreak{}reclaim(self, block=False)}（第 130--141 行）负责把 H2D 已完成的槽位归还到 \texttt{\_free\_slots}：
+\begin{lstlisting}
+while self._copy_pending:
+    slot = next(iter(self._copy_pending))    # 取字典里插入最早的槽位
+    event = self._copy_pending[slot]
+    if not block and not event.query():      # 非阻塞模式且 event 尚未完成则直接返回
+        break
+    if block:
+        event.synchronize()                  # 阻塞模式：CPU 在此等到 H2D 完成
+    self._copy_pending.pop(slot)             # 移出 pending 字典
+    self._free_slots.append(slot)            # 槽位回到空闲列表
+    if block:
+        break                                # 阻塞模式只释放一个就够用了，立即返回
+\end{lstlisting}
+\begin{itemize}
+  \item \fn{event.query()}：CUDA Event 的非阻塞查询方法——立刻返回 \fn{True}（已完成）或 \fn{False}（还在执行/排队），CPU 绝不阻塞。
+  \item 字典在 Python 3.7+ 保持插入顺序，所以 \fn{next(iter(...))} 拿的是最早进入 pending 的槽位，回收顺序公平（FIFO）。
+  \item 当 \fn{block=True}（调用方急着要槽位时调用），只阻塞等最早的那个 pending 槽位完成并归还，然后 \fn{break} 返回——够分配一个新任务了，不必把所有 pending 槽位都等完。
+  \item 再次强调：这里判断的 event 是 \texttt{h2d\_done}（H2D 传输完成事件），它只保护 \fn{host} 内存缓冲区，不保护 \fn{gpu} 缓冲——\fn{gpu} 缓冲由后面的 \texttt{compute\_done} 保护。
+\end{itemize}
+
+\subsection{\fn{submit}：提交请求与参数校验（第 143--170 行）}
+\begin{lstlisting}
+if self._closed:
+    raise RuntimeError("Prefetcher is closed")
+if isinstance(request, torch.Tensor):
+    request = BlockRequest(0, request.numel(), indices=request)
+if not isinstance(request, BlockRequest):
+    request = BlockRequest.from_block(request)
+\end{lstlisting}
+\fn{submit} 接受三种形式的输入：直接传 Tensor 视为随机索引列表（构造 \texttt{BlockRequest(0, numel, indices=tensor)}）；传普通 \fn{Block} 自动转成 \texttt{BlockRequest.from\_\allowbreak{}block}；传 \fn{BlockRequest} 原样使用。
+
+随后三道输入合法性校验：\fn{request.size} 必须在 \fn{1} 到 \texttt{self.block\_size} 之间（超出槽位宽度或 0 都抛 \texttt{ValueError("Invalid block size .\allowbreak{}.\allowbreak{}.\allowbreak{}")}）；若有 \fn{indices} 则要求 \texttt{indices.\allowbreak{}numel() == request.\allowbreak{}size}；若无 \fn{indices} 则要求 \texttt{request.\allowbreak{}start + request.\allowbreak{}size <= self.\allowbreak{}x.\allowbreak{}size(0)}（不越出源张量行数）。
+
+校验通过后：
+\begin{enumerate}
+  \item 先调一次 \texttt{self.\_reclaim()}（非阻塞）顺手清理已经完成的槽位；如果 \texttt{\_free\_slots} 为空，再调 \texttt{self.\_\allowbreak{}reclaim(block=True)}（阻塞等一个最早的 H2D 完成腾出槽位）。注意 \texttt{\_free\_slots} 永远不会为负或空时硬 pop，因为两道回收保证了至少有一个空槽。
+  \item 弹出槽位 \texttt{slot = self.\_\allowbreak{}free\_\allowbreak{}slots.pop(0)}，创建 \texttt{handle = \_\allowbreak{}Handle(request, slot)}。注意此刻槽位已经从 \texttt{\_free\_slots} 移出，但还没被 \fn{activate} 激活——它处于“已预留”状态。
+  \item 若 \fn{mode == "async"}：把 \fn{handle} 放进 \texttt{self.\_tasks} 队列交给后台 worker 线程去拷 \fn{host}，主线程立即返回 \fn{handle}！
+  \item 若是 \fn{"sync"} 模式（没有 worker 线程）：主线程当场执行同样的 \texttt{out.copy\_} 或 \texttt{index\_select}，设 \texttt{handle.staged = True} 后返回 \fn{handle}——\fn{submit} 本身在同步模式下就是一次完整的 CPU 拷贝阻塞！
+\end{enumerate}
+
+\subsection{\texttt{\_await\_staging}：主线程等待 CPU staging 完成（第 172--187 行）}
+\begin{lstlisting}
+def _await_staging(self, handle):
+    if self.mode == "sync" or handle.staged:
+        return
+    import time
+    start = time.perf_counter()
+    while not handle.staged:
+        result = self._results.get()
+        self._staged[id(result)] = result
+        staged = self._staged.pop(id(handle), None)
+        if staged is not None:
+            handle = staged
+            break
+    self.cpu_staging_stall_s += time.perf_counter() - start
+    if handle.error is not None:
+        raise RuntimeError("CPU block staging failed") from handle.error
+\end{lstlisting}
+
+逐行看这段等待逻辑的实际执行行为：
+\begin{itemize}
+  \item 若已是 \fn{sync} 模式或 \fn{handle.staged} 已经为 \fn{True}（worker 已经干完），直接返回，\textbf{不累计 \texttt{cpu\_staging\_stall\_s}}。
+  \item 若需要等待，记录起点 \fn{start}，进入 \texttt{while not handle.\allowbreak{}staged:}：
+    \begin{itemize}
+      \item 由于 worker 线程和主线程共享的是\textbf{同一个 \_Handle 对象引用}，worker 第 127 行执行 \texttt{handle.staged = True} 改的就是主线程手里的这个 \fn{handle.staged} 字段（Python GIL 保证单属性赋值原子性，虽然跨线程可见性依赖 GIL 切换，实践中几个字节码内即可见）。因此只要 worker 完成，外层循环条件 \fn{not handle.staged} 就会变成假退出——哪怕主线程一次都还没进循环体（比如 worker 在 \fn{if} 判断后、\texttt{start = perf\_\allowbreak{}counter()} 前完成），循环直接以 0 次迭代结束，计时只有几微秒。
+      \item 若循环体执行了，主线程在 \texttt{self.\_results.get()} 处阻塞等待结果队列里弹出一个 handle \fn{result}。如果弹出的恰好是别的请求的 handle（乱序完成），先放进 \texttt{\_staged} 字典暂存（key 为 \fn{id(result)} 对象地址整数），再尝试从 \texttt{\_staged} 里 \texttt{pop(id(handle), None)} 找自己；若找到了就跳出循环，没找到则进入下一轮 \texttt{while not handle.\allowbreak{}staged} 再次去队列 \fn{.get()}。下一次循环条件本身又会先检查 \fn{handle.staged}，所以即便自己早就被 worker 设好标志只是没去 \texttt{\_staged} 里翻，也能靠 \fn{handle.staged} 为真正常退出。暂存在 \texttt{\_staged} 里的其他 handle 只是同一个对象的二次引用（它们本身在工作流中被持有，不会被垃圾回收泄漏；且 \fn{id(handle)} 若后续有旧引用留在 \texttt{\_staged}，由于主流程按 handle 消费，每个 handle 最多被取走一次或留着极少量字典项直到预取器销毁——尺寸极小，仅几十字节）。我们如实按代码机制描述，不夸大也不臆造 bug。
+    \end{itemize}
+  \item 累计等待耗时到 \texttt{self.cpu\_\allowbreak{}staging\_\allowbreak{}stall\_\allowbreak{}s}（对应指标“CPU 因后台 staging 未就绪而等待的时间”，实测为 $0$ 或极小，表明后台 staging 速度跟得上 GPU 消费）。随后检查 \fn{handle.error}：若 worker 拷贝时出过错（比如传入的 \fn{indices} 不是 CPU int64 或越界），在这里统一抛 \fn{RuntimeError} 并用 \fn{from handle.error} 链接原始异常堆栈，方便定位根因。
+\end{itemize}
+
+\subsection{\fn{activate}：把数据从 pinned 搬上 GPU（第 189--225 行）}
+\begin{lstlisting}
+if handle.launched:
+    return handle
+self._await_staging(handle)
+if handle.error is not None:
+    raise RuntimeError("CPU block staging failed") from handle.error
+slot = handle.slot
+size = handle.request.size
+if self._slot_active[slot] not in (None, handle):
+    raise RuntimeError("Release the current GPU block before reusing its slot")
+self._slot_active[slot] = handle
+\end{lstlisting}
+开头先做幂等保护：如果 \fn{handle.launched} 已经为真（已经提交过 H2D 了），直接返回 \fn{handle}，\textbf{不会重复发起第二次 H2D 拷贝}——所以提前预调用 \fn{activate} 后后面 \fn{acquire} 内部再调一次 \fn{activate} 是完全无害的（\fn{acquire} 第一行就会调 \texttt{self.activate(handle)}）。随后确保 staging 完成、槽位未被别的活跃 handle 占用（\texttt{\_slot\_active[slot]} 允许 \fn{None} 或当前 handle 自己，其他情况抛错），并把 \texttt{\_slot\_active[slot]} 设为当前 handle。
+
+\textbf{async 分支}（第 200--211 行）：
+\begin{lstlisting}
+compute_done = self._slot_compute_done[slot]
+if compute_done is not None:
+    self.copy_stream.wait_event(compute_done)
+with torch.cuda.stream(self.copy_stream):
+    if self.profile:
+        handle.h2d_start = torch.cuda.Event(enable_timing=True)
+        handle.h2d_start.record(self.copy_stream)
+    self.gpu[slot, :size].copy_(self.host[slot, :size], non_blocking=True)
+    handle.h2d_done = torch.cuda.Event(enable_timing=self.profile)
+    handle.h2d_done.record(self.copy_stream)
+self._copy_pending[slot] = handle.h2d_done
+\end{lstlisting}
+\begin{itemize}
+  \item 先让 \texttt{copy\_stream} 等待 \texttt{compute\_done}（若该槽位之前被用过并 release 过）——保护 GPU 缓冲旧数据。
+  \item 在 \texttt{with torch.cuda.stream(self.copy\_\allowbreak{}stream):} 上下文内切换当前线程的当前 CUDA 流为拷贝流，\texttt{self.gpu[slot, :size].copy\_\allowbreak{}(self.host[slot, :size], non\_\allowbreak{}blocking=True)} 发出异步 H2D 拷贝（源是 pinned 内存，所以驱动执行真正的异步 DMA）。\fn{gpu[slot, :size]} 是视图切片，保证只写前 \fn{size} 行（尾块行数小于槽宽时不会覆盖尾部区域之外，也不会读到未初始化尾部——消费端也只读前 \fn{size} 行）。
+  \item 记录 \texttt{handle.h2d\_done}（注意 \texttt{enable\_\allowbreak{}timing=self.profile}：当 \fn{profile=False} 时这个 event 是\textbf{不开启计时功能}的普通同步 event！不开启 timing 的 CUDA event 创建和 record 开销更低，因为驱动不用为它记录 GPU 全局时间戳）。只有在 \fn{self.profile=True} 时才额外创建 \texttt{h2d\_start} 事件（也是 timing event）放在 H2D 之前，用于测出精确 H2D 耗时。
+  \item 把 \texttt{self.\_\allowbreak{}copy\_\allowbreak{}pending[slot] = handle.h2d\_\allowbreak{}done} 登记进待回收字典。这段代码执行完，CPU 主线程立刻离开 \fn{activate}，不等 H2D 完成。
+\end{itemize}
+
+\textbf{sync 分支}（第 212--223 行）对比：
+\begin{itemize}
+  \item 若有旧 \texttt{compute\_done} 直接调 \texttt{compute\_\allowbreak{}done.synchronize()}（CPU 阻塞等 GPU 算完）；
+  \item 在 \texttt{compute\_stream}（因为 copy\_stream 就是它）上拷贝，但用 \texttt{non\_blocking=False}（同步语义拷贝）；
+  \item 随后立刻调 \texttt{self.compute\_\allowbreak{}stream.synchronize()}（CPU 阻塞等流上全部任务完成），然后\texttt{self.\_\allowbreak{}free\_\allowbreak{}slots.append(slot)} \textbf{当场归还槽位}！
+  \item 对比 async 分支：async 分支里槽位此时\textbf{不会}回到 \texttt{\_free\_slots}，要等到 \texttt{\_reclaim} 确认 \texttt{h2d\_done} 完成才归还；而 sync 分支因为已经调用了 \texttt{compute\_\allowbreak{}stream.synchronize()} 确认数据连 GPU 都算完了，可以立即安全归还 \fn{host} 槽位（不过归还后 \fn{gpu} 槽位的保护依然靠 \texttt{\_slot\_compute\_done}，因为下一个 H2D 在 sync 模式同样要先 \texttt{compute\_\allowbreak{}done.synchronize()}）。所以 sync 模式槽位每步都在两个槽之间轮转，但每次轮转都要把 GPU 完全排空一次。
+\end{itemize}
+最后第 224 行 \texttt{handle.launched = True} 并返回 \fn{handle}。
+
+\subsection{\fn{acquire}、\fn{release}、\texttt{iter\_batches}（第 227--275 行）}
+\begin{itemize}
+  \item \fn{acquire(handle)}：先拒绝已 release 的 handle（\texttt{handle.compute\_\allowbreak{}done is not None} 时抛 \fn{RuntimeError}），调 \texttt{self.activate(handle)} 确保 H2D 已发射。在 async 模式下：
+    \begin{itemize}
+      \item 若 \fn{self.profile=True}：额外在 \texttt{compute\_stream} 上创建并记录一对计时事件 \texttt{wait\_start}（放在 \texttt{wait\_event} 之前），执行 \texttt{self.compute\_\allowbreak{}stream.wait\_\allowbreak{}event(handle.h2d\_\allowbreak{}done)}，再记录 \texttt{wait\_done}。这样在 GPU 时间线上，如果 H2D 早已完成（被计算重叠掩盖了），compute stream 一到 \texttt{wait\_event} 标记就立刻通过，\texttt{wait\_start} 到 \texttt{wait\_done} 的间隔几乎为 0（实测均值仅 $0.0102\ \text{ms}$）；若 H2D 尚未完成，\texttt{wait\_start} 到 \texttt{wait\_done} 的间隔就等于 GPU 计算流在事件处空等的真实时长。这把“exposed H2D wait（计算流暴露的等待）”与“H2D copy 总时长（\texttt{h2d\_start} 到 \texttt{h2d\_done} 的后台传输时间，均值 3.81 ms）”区分成了两个独立指标。
+      \item 若 \fn{self.profile=False}：只执行 \texttt{self.compute\_\allowbreak{}stream.wait\_\allowbreak{}event(handle.h2d\_\allowbreak{}done)}，不创建额外计时 event。
+    \end{itemize}
+    在 sync 模式下：因为 \fn{activate} 已经同步过了，不做 \texttt{wait\_event}；若 \fn{profile=True} 直接把 \texttt{(h2d\_\allowbreak{}start, h2d\_\allowbreak{}done)} 同时 append 进 \texttt{wait\_samples} 和 \texttt{h2d\_samples}——所以 sync 模式下 \texttt{timing\_ms()} 返回的 \texttt{h2d\_wait\_ms} 含义是“串行暴露在训练步里的 H2D 拷贝耗时”（3.455 ms），与 async 模式下“GPU 空等 H2D 的时间”（0.0102 ms）统计口径略有差别，读报告时务必注意这一点。
+    最后返回 \texttt{PrefetchBatch(self.\allowbreak{}gpu[slot, :size], handle.\allowbreak{}request, slot, handle)}。
+  \item \fn{release(batch)}（第 248--255 行）：幂等保护（若 \fn{handle} 为 \fn{None} 或 \texttt{handle.compute\_done} 已存在则直接返回，重复 release 不会多插事件）。创建 \fn{torch.cuda.Event()}（普通非计时事件）记录到 \texttt{compute\_stream}，存入 \texttt{handle.compute\_done} 和 \texttt{\_\allowbreak{}slot\_\allowbreak{}compute\_\allowbreak{}done[batch.slot]}，并把 \texttt{\_\allowbreak{}slot\_\allowbreak{}active[batch.slot]} 清回 \fn{None}。它\textbf{不会}把 slot 放进 \texttt{\_free\_slots}（因为 \fn{host} 槽位的回收只跟 H2D 有关，跟 \fn{release} 无关；如果 \fn{host} 槽位还卡在 \texttt{\_copy\_pending} 里就继续等 \texttt{\_reclaim}）。\fn{release} 只是标记“\texttt{compute\_stream} 后续对 gpu 槽位的保护依赖点在这里”。
+  \item \texttt{iter\_batches(blocks)}（第 257--275 行）：把预取器包装成对任意 \fn{Block} 容器都适用的批量迭代器：
+    \begin{lstlisting}
+iterator = iter(blocks)
+pending = deque()
+for block in iterator:
+    pending.append(self.submit(block))
+    if len(pending) == 2:
+        break
+while pending:
+    handle = pending.popleft()
+    batch = self.acquire(handle)
+    for block in iterator:
+        pending.append(self.submit(block))
+        break
+    if pending:
+        self.activate(pending[0])
+    try:
+        yield batch
+    finally:
+        self.release(batch)
+    \end{lstlisting}
+    先用两个 \fn{for} 预取填满最多 2 个待处理请求；随后每次循环弹出一个队首 \fn{acquire}，再从源迭代器取下一个新块补进队尾（保持队列里还有未完成的在途请求），并提前 \texttt{activate(pending[0])} 触发下一个块的 H2D。最关键的是 \texttt{try: yield batch finally: self.\allowbreak{}release(batch)}——把数据块交给使用方（例如 \texttt{InexactJoker.\_\allowbreak{}prediction\_\allowbreak{}batches}）处理，当使用方处理完这一批、循环回来继续取下一批（或外部 \fn{break} 提前结束生成器触发 \fn{GeneratorExit}）时，\fn{finally} 都会可靠地执行 \fn{release(batch)}，保证每块缓冲都被正确归还保护标记。如果调用者把生成器半路丢弃且从不关闭，生成器垃圾回收时 Python 也会关闭生成器执行 \fn{finally}。
+\end{itemize}
+
+\subsection{\texttt{timing\_ms}、\fn{close} 与上下文管理协议（第 277--297 行）}
+\begin{itemize}
+  \item \texttt{timing\_ms()}：对 \texttt{wait\_samples} 和 \texttt{h2d\_samples} 里存的每对 \texttt{(start\_\allowbreak{}event, end\_\allowbreak{}event)} 调用 \texttt{start.elapsed\_\allowbreak{}time(end)}（CUDA Event 方法，返回两事件之间的毫秒数浮点值），返回字典 \texttt{"h2d\_wait\_ms"} 和 \texttt{"h2d\_copy\_ms"}（都是浮点列表）。注意当 \fn{profile=False} 时两个列表为空，返回的是 \fn{[ ], [ ]}，不会报错——因此在生产 \fn{--prefetch-profile} 未开启时，\fn{InexactJoker} 写进 \texttt{self.prefetch\_stats} 的这两个字段是空列表（只有 \texttt{cpu\_staging\_stall\_s} 有非零浮点累计值）。
+  \item \fn{close()}：幂等（已关闭直接返回）。先设 \texttt{self.\_closed = True}；若有 worker 线程，往 \texttt{\_tasks} 里放入停止哨兵 \fn{None} 并调用 \texttt{self.\_worker.join()}（阻塞等 worker 把手头正在做的任务做完、循环取到 \fn{None} 退出后才返回——这保证了不会在 worker 还在往 \fn{host} 写数据时就释放或复用内存）。随后 async 模式调 \texttt{self.copy\_\allowbreak{}stream.synchronize()}（确保所有排队 H2D 完成），再调 \texttt{self.compute\_\allowbreak{}stream.synchronize()}（确保计算流上所有工作完成）。退出上下文后 worker 线程彻底停止（单测 \texttt{assert not prefetcher.\_\allowbreak{}worker.is\_\allowbreak{}alive()} 验证的就是 \fn{close} 后 \texttt{\_worker} 对象的 \texttt{is\_alive()} 为假——sync 模式 \texttt{\_worker} 本来就是 \fn{None}，所以单测写成 \texttt{worker is None or not worker.is\_\allowbreak{}alive()}）。
+  \item \texttt{\_\_enter\_\_} 返回 \fn{self}，\texttt{\_\allowbreak{}\_\allowbreak{}exit\_\allowbreak{}\_\allowbreak{}(exc\_\allowbreak{}type, exc, tb)} 调 \fn{self.close()}（返回值 \fn{None} 即 \fn{False}，表示不吞掉块内抛出的异常，原异常照常向上传播，只是清理工作一定做完）。
+\end{itemize}
+
+\section{与 \fn{InexactJoker} 配合时的完整闭环小结}
+把数据流串起来看一遍（生产 CIFAR 训练配置）：
+\begin{enumerate}
+  \item 初始化后，\fn{model.x} 是 CPU 上 $(4{,}001{,}792, 3072)$ FP32 连续张量（45.8 GiB），\fn{model.y} 是 GPU 上 $(4{,}001{,}792, 10)$ FP32；\texttt{model.opt\_blocks} 是 1954 个（$4{,}001{,}792 / 2048 = 1954.0$，精确整除！验算：$1954 \times 2048 = 4{,}001{,}792$，所以 CIFAR-5M 的 \texttt{opt\_blksz=2048} 没有尾块，每一块都恰好 2048 行，100\% 命中主块 CUDA Graph 路由，从不触发尾块 Cholesky 路径！这是一个有趣的数字发现：$4{,}001{,}792 = 2048 \times 1954$）个持有 \fn{self.x} 引用的 \fn{Block}。
+  \item 训练进入 \fn{fit} 时创建 \texttt{AsyncBlockPrefetcher(self.\allowbreak{}x, 2048, .\allowbreak{}.\allowbreak{}.\allowbreak{})} 并赋给 \texttt{self.\_\allowbreak{}train\_\allowbreak{}prefetcher}。
+  \item 每次 \texttt{\_next\_opt\_block} 用 \texttt{self.\_\allowbreak{}sample\_\allowbreak{}block("random")} 从 \texttt{opt\_blocks} 抽一个 \fn{Block}（它携带正确的 \texttt{start\_ind} 和 \fn{label} 属性）传给 \texttt{prefetcher.\allowbreak{}submit(block)}，worker 线程按 \texttt{block.start\_ind} 从 \fn{self.x} 拷进 \fn{host} 再异步 H2D 到 \fn{gpu[slot]}。
+  \item 返回的 \fn{PrefetchBatch} 进入 \texttt{\_fit\_one\_block}：\fn{block.data} 是 GPU 上的 \fn{gpu[slot, :2048]} 视图，\fn{block.label} 通过 \fn{payload.label} 取到 GPU 上对应的标签切片；\fn{gram} 把 \fn{data} 存进 \texttt{\_rff\_data} 给 \texttt{update\_theta} 复用，\texttt{\_fit\_one\_block} 末尾 \texttt{\_\allowbreak{}release\_\allowbreak{}opt\_\allowbreak{}block(batch)} 调 \texttt{prefetcher.\allowbreak{}release(batch)} 打上 \texttt{compute\_done} 事件。
+  \item 15,000 步结束后（或异常中断时），\fn{InexactJoker.fit} 的 \fn{finally} 块关闭预取器并保存 \texttt{prefetch\_stats}。
+\end{enumerate}
+
+有了 \fn{Block} 与 \fn{PrefetchBatch}，外层每次迭代所需的数据和设备视图已经就位。接下来进入块内计算的第一个组件：\src{src/kernels/kernel.py} 如何把坐标张量变成核矩阵或矩阵向量积。

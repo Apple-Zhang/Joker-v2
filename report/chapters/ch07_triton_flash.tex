@@ -1,0 +1,339 @@
+\chapter{Triton 算子与 Flash 后端实现：\fn{triton_dot.py} 与 \fn{flash.py}}
+\label{ch:triton-flash}
+
+当模型满足精确核、FP32 和 CUDA 条件时，第 \ref{ch:kernel-base} 章的核接口被 \texttt{FlashDotKernelBackend} 替换。它的计算核心是两份文件：\src{src/kernels/triton_dot.py}（106 行 device kernel）和 \src{src/kernels/flash.py}（324 行 host 封装）。第 \ref{sec:triton-infra} 节和第 \ref{sec:split-n} 节已解释融合与 Split-N 的加速原理，本章把设计落成具体的指针偏移、mask 广播、编译期常量与 host 缓冲生命周期。
+
+\section{Triton 程序入口、参数表与编译模型}
+
+\subsection{\fn{@triton.jit} 的编译时机与 specialization}
+\src{src/kernels/triton_dot.py} 开头只有三行 import：
+\begin{lstlisting}[style=tritoncode]
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
+\end{lstlisting}
+函数定义顶部的装饰器 \fn{@triton.jit} 把普通 Python 函数变成一个 \textbf{JIT（Just-In-Time，即时编译）kernel 对象}。当你第一次以 \texttt{kernel[grid](args..., CONST\_\allowbreak{}A=...)} 的形式调用它时，Triton 会读取 Python 函数源码 AST，把类型注解和参数类型（张量指针的 dtype、标量的 dtype）以及所有 \fn{tl.constexpr} 参数的具体值一起作为编译键（cache key），生成 LLVM IR $\to$ PTX $\to$ GPU cubin 机器码并缓存起来。下一次以\textbf{相同}的 constexpr 值和参数类型调用就直接命中编译缓存；只要任意一个 \fn{tl.constexpr} 的值改变，Triton 就会\textbf{重新编译一份新的 kernel 二进制}。
+
+这一点在本项目里很重要：改变 \fn{--split-n}（对应 \fn{SPLIT_N}）、切换 \fn{--storage-dtype} 从 bf16 到 fp32（改变了指针 \fn{r_ptr, c_ptr} 的元素类型）、或者切换精度调度使 \fn{ALLOW_TF32} 从 \fn{True} 变 \fn{False}、或者切换了不同的核（\fn{KERNEL_TYPE} 或 \fn{ARC_ORDER} 改变）、或者调用自核矩阵与交叉矩阵（\fn{SELF_GRAM} 不同），都会触发一次新的 Triton 编译（耗时通常在零点几秒到一秒多），之后重复调用就免编译了。这就是为什么 benchmark 必须先做 warmup 把 JIT 编译排除在中位延迟之外。
+
+\subsection{完整参数表：哪些是运行时变量，哪些是编译期常量？}
+\texttt{\_\allowbreak{}flash\_\allowbreak{}dot\_\allowbreak{}matvec\_\allowbreak{}kernel}（\src{triton_dot.py:6-34}）的 19 个运行时参数和 10 个编译期常量如下（在 host 侧由 \texttt{FlashDotKernelBackend.\_\allowbreak{}launch} 第 156--183 行传入）：
+
+\begin{table}[htbp]
+\centering
+\caption{\fn{_flash_dot_matvec_kernel} 全部参数的含义与来源}
+\label{tab:triton-params}
+\small
+\begin{tabularx}{\linewidth}{L{3.4cm}L{2.2cm}Y}
+\toprule
+参数名 & 类别 & 含义与 dtype / shape \\
+\midrule
+\fn{r_ptr}, \fn{c_ptr} & 运行时指针 & 行侧坐标矩阵和列侧坐标矩阵，形状分别是 $(\text{lead\_r}, d_{\text{pad}})$ 与 $(\text{lead\_c}, d_{\text{pad}})$，元素类型为 \fn{storage_dtype}（如 BF16）。 \\
+\fn{v_ptr} & 运行时指针 & 权重/系数向量 \fn{values}，形状 $(n_{\text{cols}}, n_{\text{target}})$，在 host 侧统一转成 \textbf{FP32} 且连续（\src{flash.py:265} 或外层传入的 \fn{delta}/\fn{values}）。 \\
+\fn{r_stat_ptr}, \fn{c_stat_ptr} & 运行时指针 & 行/列样本的统计量（FP32 一维数组，长度 $\text{lead\_r}$ / $\text{lead\_c}$）。 \\
+\fn{r_aux_ptr}, \fn{c_aux_ptr} & 运行时指针 & 辅助统计量（ArcCos 用逆范数；其他核传 1 元素 dummy 张量）。 \\
+\fn{partial_ptr} & 运行时指针 & 输出工作区，逻辑形状 $(\text{split}, \text{out\_rows}, n_{\text{target}})$，FP32。 \\
+\fn{n_rows}, \fn{n_cols} & 运行时标量 & 本次计算的 \textbf{有效}行数（$0 < i < n_{\text{rows}}$）与列数（样本数 $N$ 或块宽 $b$），int32。 \\
+\fn{out_rows} & 运行时标量 & \fn{partial} 在第二维（行维）的物理步长跨度（host 保证 \texttt{partial.shape[1] == out\_\allowbreak{}rows}，所以写地址用它而不是 \fn{n_rows}）。 \\
+\fn{n_targets} & 运行时标量 & 右端列数 $m$（也是 \fn{v_ptr} 的行步长和 \fn{partial} 的最后一维长度）。 \\
+\fn{gamma} & 运行时标量 & 核参数 $\gamma$，Python \fn{float} 传入 Triton（默认作为 fp32 标量参与运算）。 \\
+\fn{d_stride} & 运行时标量 & 坐标矩阵的行步长，host 传 \fn{self.d_pad}（例如 96）。 \\
+\fn{n_c_tiles} & 运行时标量 & 列块总数 $\lceil n_{\text{cols}} / \text{BLOCK\_C} \rceil$（host 算好传入，省去 kernel 内算除法）。 \\
+\fn{r_index_offset}, \fn{c_index_offset} & 运行时标量 & 行/列坐标在全局训练集中的起始下标偏移（用于对角线判断的全局下标对齐）。 \\
+\texttt{BLOCK\_\allowbreak{}R, BLOCK\_\allowbreak{}C, BLOCK\_\allowbreak{}D} & \fn{tl.constexpr} & 行/列/特征 tile 宽度，固定 64、64、32。 \\
+\fn{D_CHUNKS} & \fn{tl.constexpr} & 特征块数 \fn{d_pad // 32}（$d=90$ 时为 3）。 \\
+\fn{SPLIT_N} & \fn{tl.constexpr} & 列维切分份数（如 16）。 \\
+\fn{KERNEL_TYPE} & \fn{tl.constexpr} & 核类型编号：0=RBF, 1=Matérn-1/2, 2=Student-t, 3=ArcCos。 \\
+\fn{ARC_ORDER} & \fn{tl.constexpr} & ArcCos 阶数（0 或 1，非 ArcCos 核也传但不用）。 \\
+\fn{ALLOW_TF32} & \fn{tl.constexpr} & 是否允许 \fn{tl.dot} 使用 TF32（仅在输入为 FP32 时有效）。 \\
+\fn{SELF_GRAM} & \fn{tl.constexpr} & 是否对全局对角位置强制写入精确自相关值。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+另外两个不写在函数参数表里、但作为 launch options 在 host 侧传给 \texttt{launcher[grid](...)} 的参数是 \fn{num_warps}（默认 4）和 \fn{num_stages}（默认 2）。它们同样是 Triton 编译缓存 key 的一部分（改变它们也会重新编译）。
+
+\section{Device Kernel 逐行精读（\fn{triton_dot.py:35-106}）}
+
+\subsection{第 35--48 行：Program 坐标、行索引、列区间均分与累加器}
+\begin{lstlisting}[style=tritoncode]
+pid_r = tl.program_id(0)
+pid_s = tl.program_id(1)
+target = tl.program_id(2)
+rows = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+row_mask = rows < n_rows
+base_tiles = n_c_tiles // SPLIT_N
+remainder = n_c_tiles % SPLIT_N
+tile_start = pid_s * base_tiles + tl.minimum(pid_s, remainder)
+tile_end = tile_start + base_tiles + (pid_s < remainder).to(tl.int32)
+acc = tl.zeros((BLOCK_R,), dtype=tl.float32)
+r_stat = tl.load(r_stat_ptr + rows, mask=row_mask, other=0.0)
+if KERNEL_TYPE == 3:
+    r_aux = tl.load(r_aux_ptr + rows, mask=row_mask, other=0.0)
+log2e = 1.4426950408889634
+\end{lstlisting}
+
+\begin{itemize}
+  \item \texttt{tl.program\_\allowbreak{}id(0/1/2)}：分别对应 CUDA 内置变量 \texttt{blockIdx.\allowbreak{}x / blockIdx.\allowbreak{}y / blockIdx.\allowbreak{}z}——也就是当前这个 CTA 在三维 grid 三个轴上的编号（对应关系见附录 \ref{app:gpu}）。
+  \item \texttt{rows = pid\_\allowbreak{}r * BLOCK\_\allowbreak{}R + tl.arange(0, BLOCK\_\allowbreak{}R)}：\fn{tl.arange(0, 64)} 生成向量 $[0, 1, \dots, 63]$（注意 Triton 的 \fn{tl.arange} 要求起止是 2 的幂跨度，这里 64 满足）。所以 \fn{rows} 是一个形状 $(64,)$ 的 int32 向量，存的是当前 CTA 负责的行下标 $64 \cdot \text{pid\_r} + i$（$i=0..63$）。\texttt{row\_\allowbreak{}mask = rows < n\_\allowbreak{}rows} 是 $(64,)$ 布尔向量，标记哪些行号没有超出有效行数。
+  \item \textbf{列块区间均分公式的证明}：设 \fn{base_tiles = q}、\fn{remainder = r}（$n_{\text{c\_tiles}} = qS + r$，$0 \le r < S$）。对于分片编号 $s \in \{0, \dots, S-1\}$：
+    \[
+      \text{tile\_start}(s) = s \cdot q + \min(s, r),\qquad
+      \text{tile\_end}(s) = \text{tile\_start}(s) + q + \mathbf{1}[s < r].
+    \]
+    因为 \texttt{tile\_\allowbreak{}start(s+1) - tile\_\allowbreak{}end(s)} $= [ (s+1)q + \min(s+1,r) ] - [ sq + \min(s,r) + q + \mathbf{1}[s<r] ] = \min(s+1,r) - \min(s,r) - \mathbf{1}[s<r] = 0$（若 $s < r$，两项都是 $r$ 当 $s+1 \le r$ 时差为 1 减 1 为 0；若 $s \ge r$ 两项都为 $r$ 差为 0 减 0 为 0），所以相邻分片区间\textbf{严格首尾相接、不重不漏}。前 \fn{remainder} 个分片（$s = 0, \dots, r-1$）各分到 $q+1$ 个列块，剩下的 $S - r$ 个分片各分到 $q$ 个列块。代码第 43 行把 Python 布尔表达式 \texttt{(pid\_\allowbreak{}s < remainder)} 通过 \fn{.to(tl.int32)} 显式转成 int32（0 或 1）加到整数上，避免不同 Triton 版本对 bool 隐式提升类型时的差异。
+  \item \fn{acc} 是 FP32 长度为 64 的向量累加器（最终输出行向量的累加桶）；\fn{r_stat} 在列循环外只加载一次（因为行下标在整个 CTA 生命周期内不变！），用 \texttt{mask=row\_\allowbreak{}mask, other=0.0} 防止读超出 \fn{r_stat} 数组末尾的显存地址。无效行加载到的 \fn{other=0.0} 后面反正不会被写出（写出也有 \fn{row_mask}），所以完全无害。
+  \item 第 46 行 \texttt{if KERNEL\_\allowbreak{}TYPE == 3:}：由于 \fn{KERNEL_TYPE} 是 \fn{tl.constexpr}，Triton 在编译时做常量折叠——对于 RBF 编译版本，这个 \fn{if} 块连同里面的 \fn{tl.load} 和 \fn{r_aux} 变量会被\textbf{彻底从 IR 中删掉}，即使 host 传的是 1 元素 dummy 指针也不会产生任何访存指令或寄存器占用。
+  \item \texttt{log2e = 1.\allowbreak{}4426950408889634} 是 $\log_2 e$ 的 float64 字面量；Triton 在标量浮点运算中按 FP32 上下文处理为约 $1.442695$ 的 FP32 常量。
+\end{itemize}
+
+\subsection{第 49--65 行：列块循环、特征分块加载与 \fn{tl.dot}}
+\begin{lstlisting}[style=tritoncode]
+for c_tile in range(tile_start, tile_end):
+    cols = c_tile * BLOCK_C + tl.arange(0, BLOCK_C)    # (64,)
+    col_mask = cols < n_cols                           # (64,)
+    dot = tl.zeros((BLOCK_R, BLOCK_C), dtype=tl.float32)
+    for d_chunk in tl.static_range(D_CHUNKS):
+        ds = d_chunk * BLOCK_D + tl.arange(0, BLOCK_D)  # (32,)
+        r_chunk = tl.load(
+            r_ptr + rows[:, None] * d_stride + ds[None, :],
+            mask=row_mask[:, None],
+            other=0.0,
+        )
+        c_chunk = tl.load(
+            c_ptr + cols[:, None] * d_stride + ds[None, :],
+            mask=col_mask[:, None],
+            other=0.0,
+        )
+        dot = tl.dot(r_chunk, tl.trans(c_chunk), acc=dot, allow_tf32=ALLOW_TF32)
+\end{lstlisting}
+
+我们把地址表达式按 NumPy/PyTorch 的 shape 广播规则算清楚（这是读 Triton 代码最核心的基本功）：
+\begin{itemize}
+  \item \fn{rows} 形状 $(64,)$，\fn{rows[:, None]} 变成形状 $(64, 1)$ 的列向量；\fn{ds} 形状 $(32,)$，\fn{ds[None, :]} 变成形状 $(1, 32)$ 的行向量。
+  \item \texttt{rows[:, None] * d\_\allowbreak{}stride} 形状 $(64, 1)$，加上 \fn{ds[None, :]} 形状 $(1, 32)$，广播后得到 \textbf{shape $(64, 32)$ 的二维指针偏移矩阵}。第 $(i, k)$ 个元素对应的内存地址是 \texttt{r\_\allowbreak{}ptr + (pid\_\allowbreak{}r*64 + i)*d\_\allowbreak{}stride + (d\_\allowbreak{}chunk*32 + k)}——这正是第 \fn{pid_r*64+i} 行样本的第 \fn{ds[k]} 个特征坐标！因为输入坐标矩阵是行主序（row-major，一行内特征连续存储，相邻两行之间相隔 \fn{d_stride = d_pad} 个元素），所以行内 32 个特征地址连续、32 行之间跨度为 \fn{d_stride}。
+  \item \texttt{mask=row\_\allowbreak{}mask[:, None]} 形状 $(64, 1)$，广播到 $(64, 32)$ 的地址矩阵——意思是：只要第 $i$ 行越界（\texttt{row\_\allowbreak{}mask[i] == False}），这一整行 32 个元素的 \fn{tl.load} 都不会真的去显存读，而是直接把对应元素填成 \fn{other=0.0}。\fn{c_chunk} 同理用 \fn{col_mask[:, None]} 保护列越界。再次注意这里 mask 只防行越界、不防列（特征维）越界，因为 host 已经把坐标矩阵补零加宽到了 \fn{d_pad}，所以 \fn{ds} 永远落在合法的 $[0, d_{\text{pad}})$ 范围内。
+  \item \fn{tl.trans(c_chunk)} 把 $(64, 32)$ 的 \fn{c_chunk} 转置成 $(32, 64)$，于是 \texttt{tl.dot(r\_\allowbreak{}chunk, tl.trans(c\_\allowbreak{}chunk), acc=dot, ...)} 做的是 $(64, 32) \times (32, 64)$ 矩阵乘并累加到 \fn{acc=dot}（FP32，$(64, 64)$），返回结果赋回 \fn{dot}。经过 \fn{D_CHUNKS} 轮后，\fn{dot[i, j]} 就等于第 $i$ 个行样本与第 $j$ 个列样本在全部 $d$ 维坐标上的完整内积（低精度 Tensor Core 输入乘、FP32 累加）。
+  \item \texttt{allow\_\allowbreak{}tf32=ALLOW\_\allowbreak{}TF32}：Triton 3.x 里这是 \fn{input_precision} 参数的兼容写法。它的作用是：\textbf{只有当 \fn{r_chunk} 和 \fn{c_chunk} 都是 FP32（float32）时}，\fn{allow_tf32=True} 才允许编译器用 TF32 Tensor Core 指令做乘加；如果输入本身是 BF16（\fn{torch.bfloat16}），它们本来就映射到 BF16 MMA 指令，\fn{allow_tf32} 设 True 或 False 对 BF16 指令选择毫无影响（这一点在 Triton 3.7 源码文档里有明确说明）。因此不要误以为 BF16 模式下 \fn{allow_tf32=True} 会引入 TF32——BF16 模式下跑的就是 BF16 MMA。
+\end{itemize}
+
+\subsection{第 66--98 行：epilogue 与全局对角线特判}
+核函数部分公式在第 \ref{sec:triton-infra} 节的表 \ref{tab:epilogue} 已完整列出，这里补充与 \fn{triton_dot.py} 源码逐字对应的几个实现点：
+\begin{itemize}
+  \item \fn{c_stat} 在每个列块的内层 \fn{tl.static_range} 循环结束之后、核函数 \fn{if} 之前加载（第 66 行）：因为 \fn{c_stat} 是按列下标索引的，换列块就换 \fn{cols}，不能放到外层循环外面。而 \fn{c_aux} 只在 \fn{KERNEL_TYPE == 3} 的 \fn{else} 分支里加载（第 77 行）。
+  \item RBF 分支用 \texttt{tl.\allowbreak{}minimum(exponent, 0.\allowbreak{}0)} 后调 \fn{tl.math.exp2(...)}；Matern 用 \fn{tl.sqrt(dist2)}；Student 用普通除法 \texttt{1.\allowbreak{}0 / (1.\allowbreak{}0 + gamma * dist2)}。
+  \item ArcCos 分支里调的是 \texttt{libdevice.acos(cos\_\allowbreak{}theta)}（从 \texttt{triton.\allowbreak{}language.\allowbreak{}extra.\allowbreak{}cuda.\allowbreak{}libdevice} 导入的 CUDA libdevice 数学库函数），常数圆周率直接写字面量 \fn{3.141592653589793}（FP32 下约为 3.1415927）。\fn{valid} 用两个二维布尔矩阵做逐元素与运算 \texttt{(r\_\allowbreak{}stat[:, None] > 0.0)} 与 \texttt{(c\_\allowbreak{}stat[None, :] > 0.0)} 按位与（在 Python 中必须写 \texttt{\&} 并用括号包两边，不能写 Python 关键字 \fn{and}——因为 Triton 张量不能用 \fn{and} 求布尔真值！）。
+  \item \fn{SELF_GRAM} 块（第 90--98 行）：当 \fn{SELF_GRAM=False}（例如预测时 \fn{x_i} 和 \fn{x_j} 不是同一个对象）时整个块不编译。当 \fn{True} 时，\fn{diagonal} 是 $(64, 64)$ 布尔矩阵。对 \fn{KERNEL_TYPE <= 2} 用 \texttt{tl.full((BLOCK\_\allowbreak{}R, BLOCK\_\allowbreak{}C), 1.0, tl.float32)} 生成全 1 矩阵作为 \fn{self_value}（注意 Triton 的 \texttt{if KERNEL\_\allowbreak{}TYPE <= 2 / elif ARC\_\allowbreak{}ORDER == 0 / else} 全是 \fn{constexpr} 分支，编译后只保留一个 \fn{self_value} 定义，不会报未定义变量）；最后 \texttt{k = tl.where(diagonal, self\_\allowbreak{}value, k)} 用 \fn{tl.where} 把对角位置替换为 \fn{self_value}，其余位置保留 \fn{k}。
+\end{itemize}
+
+\subsection{第 99--106 行：乘向量归约与写回地址}
+\begin{lstlisting}[style=tritoncode]
+values = tl.load(
+    v_ptr + cols * n_targets + target,
+    mask=col_mask,
+    other=0.0,
+)
+acc += tl.sum(k * values[None, :], axis=1)
+...
+offsets = (pid_s * out_rows + rows) * n_targets + target
+tl.store(partial_ptr + offsets, acc, mask=row_mask)
+\end{lstlisting}
+\begin{itemize}
+  \item \fn{v_ptr} 指向的是形状 $(n_{\text{cols}}, n_{\text{target}})$、行主序连续存储的二维矩阵（在 Python 中形状为 \fn{(n_cols, m)} 的张量，行与行之间相隔 \fn{n_targets} 个浮点数）。第 \fn{j} 行、第 \fn{target} 列的线性偏移就是 \texttt{cols * n\_\allowbreak{}targets + target}。所以 \fn{values} 是形状 $(64,)$ 的 FP32 向量，越界列读入 \fn{other=0.0}。
+  \item \texttt{k * values[None, :]}：\fn{k} 是 $(64, 64)$，\fn{values[None, :]} 是 $(1, 64)$，广播相乘得到 $(64, 64)$，其中第 $i$ 行第 $j$ 列就是 $k_{ij} v_j$；\texttt{tl.sum(..., axis=1)} 沿列轴求和得到形状 $(64,)$ 的向量，加进 \fn{acc}。注意这一行乘加和求和是在\textbf{每个分片内部跨它负责的所有列块}逐块累加的，所以 \fn{acc} 最终包含的是本分片全部列样本贡献的总和。
+  \item 写回偏移 \texttt{offsets = (pid\_\allowbreak{}s * out\_\allowbreak{}rows + rows) * n\_\allowbreak{}targets + target} 是 \textbf{行主序三维数组 \texttt{partial[split, out\_\allowbreak{}rows, n\_\allowbreak{}targets]}} 的标准一维展开公式：第 \fn{s} 个分片的起始偏移为 $s \times \text{out\_rows} \times \text{n\_targets}$；第 \fn{r} 行的偏移再加 $r \times \text{n\_targets}$；第 \fn{target} 列再加 \fn{target}。展开一下：$s \cdot \text{out\_rows} \cdot \text{n\_targets} + r \cdot \text{n\_targets} + \text{target} = (s \cdot \text{out\_rows} + r) \cdot \text{n\_targets} + \text{target}$——与代码完全一致！\texttt{tl.store(..., mask=row\_\allowbreak{}mask)} 只写有效行，不污染越界位置。
+\end{itemize}
+
+\section{Host 侧封装：\fn{FlashDotKernelBackend} 逐方法精读}
+文件 \src{src/kernels/flash.py} 总共 324 行，只有 \texttt{FlashDotKernelBackend} 和它的空壳子类 \fn{FlashRBFBackend} 两个类。下面按方法在文件中出现的顺序逐一拆解。
+
+\subsection{\fn{__init__} 与 \fn{_kernel_type}（第 11--55 行）}
+构造器接收参数：\fn{kernel}（底层 \fn{KeRBF}/\fn{KeMatern12}/\fn{KeStudenT}/\fn{KeArcCos} 实例）、\fn{device="cuda:0"}、\texttt{storage\_\allowbreak{}dtype=torch.bfloat16}、\fn{allow_tf32=True}、\fn{block_size=2048}（主优化块宽 $b$，用于 buffer 预分配）、\fn{n_target=1}、\fn{prepare_fp32=False}、\fn{split_n=None}、\fn{num_warps=4}、\fn{num_stages=2}。
+
+初始化字段中值得注意的：
+\begin{itemize}
+  \item \texttt{self.\allowbreak{}name = kernel.\allowbreak{}name}，\texttt{self.arc\_\allowbreak{}order = getattr(kernel, "order", 0)}（非 ArcCos 核没有 \fn{order} 属性，用默认 0，这个值会被传进 \fn{ARC_ORDER}，对非 ArcCos 核的编译结果没有任何影响）。
+  \item \texttt{self.\allowbreak{}gamma = float(getattr(kernel, "gamma", 1.\allowbreak{}0))}——转成 Python 原生浮点。
+  \item \fn{self._buffers} 设为空字典：字典缓存预分配输出缓冲；\texttt{self.last\_\allowbreak{}compiled = None}：保存最近一次 Triton 编译句柄（benchmark 通过 \texttt{backend.last\_\allowbreak{}compiled.n\_\allowbreak{}regs} 和 \fn{.n_spills} 读取寄存器用量）。
+  \item \texttt{self.kernel\_\allowbreak{}type = self.\_\allowbreak{}kernel\_\allowbreak{}type(kernel)}：静态方法按顺序用 \fn{isinstance} 判断：\fn{KeRBF} $\to 0$、\fn{KeMatern12} $\to 1$、\fn{KeStudenT} $\to 2$、\fn{KeArcCos} $\to 3$，否则抛 \fn{TypeError}。注意 \fn{KeMatern12} 和 \fn{KeRBF} 没有继承关系，顺序判断互不影响。
+  \item 最后若 \fn{prepare_fp32} 为真执行 \texttt{self.x\_\allowbreak{}dev\_\allowbreak{}fp32 = self.\_\allowbreak{}pad(self.x\_\allowbreak{}fp32, torch.float32)}——前面已经指出此时 \fn{self.x_fp32=None}，\fn{_pad} 会直接返回 \fn{None}。
+\end{itemize}
+
+\subsection{\fn{_stats} 与 \fn{_pad}（第 66--83 行）}
+\begin{lstlisting}
+def _stats(self, x_fp32):
+    norm2 = (x_fp32 * x_fp32).sum(dim=1)
+    if self.kernel_type == 0:
+        return -self.gamma * math.log2(math.e) * norm2, self._dummy
+    if self.kernel_type in (1, 2):
+        return norm2, self._dummy
+    norm = norm2.sqrt()
+    inv = torch.where(norm > 0, norm.reciprocal(), torch.zeros_like(norm))
+    return norm, inv
+\end{lstlisting}
+\begin{itemize}
+  \item \fn{norm2} 用 FP32 \fn{x_fp32} 计算（元素平方和，FP32 结果）。对 RBF，把 \texttt{-gamma * log2(e) * norm2} 预先合并进一个乘系数步骤存成 \fn{stat}，kernel 里只需 \texttt{dot * (2*gamma*log2e) + r\_\allowbreak{}stat + c\_\allowbreak{}stat}——这样把 $-\gamma \log_2 e (\norm{x}^2 + \norm{y}^2 - 2 x^\top y)$ 展开正好吻合，\textbf{省掉了在 kernel 里对每个 $64 \times 64$ 矩阵元素分别算一次乘法或范数平方}，范数统计每行只算一次（长度为 $N$ 的一维向量），把 $O(Nd)$ 的预处理与 $O(bN)$ 的矩阵计算量分开。
+  \item 注意返回值里当 \fn{kernel_type != 3} 时，第二项直接返回 \fn{self._dummy}（同一个对象引用，不是新分配的张量）。
+  \item \fn{_pad(x, dtype)}：若 \fn{x is None} 返回 \fn{None}；否则在 \fn{x.device} 上分配全零矩阵 \texttt{out = torch.zeros((x.size(0), self.d\_\allowbreak{}pad), device=x.device, dtype=dtype)}，再执行 \texttt{out[:, :self.d].copy\_\allowbreak{}(x.to(dtype=dtype))}。这里 \fn{x.to(dtype=dtype)} 先转精度，再拷入 \fn{out} 的前 \fn{d} 列，后 \fn{d_pad - d} 列保持全零。因为每次调用都新建 \fn{out}（而不是复用缓冲），所以在 \fn{kernel_matvec} 里每次预测都会新分配 \fn{r} 和 \fn{c} 两块 padded 矩阵。
+\end{itemize}
+
+\subsection{\fn{init_training}：\fn{d_pad} 的特殊规则与 buffer 预分配（第 85--107 行）}
+先看 \fn{d_pad} 的计算（第 90--92 行），它与通用接口 \fn{kernel_matvec} 中的 \fn{d_pad} 规则形式不同、结果等价：
+\begin{lstlisting}
+self.d_pad = max(32, triton.next_power_of_2(self.d))
+if self.d_pad - self.d >= 32:
+    self.d_pad = ((self.d + 31) // 32) * 32
+\end{lstlisting}
+规则逻辑是：先取不小于 $d$ 的 2 的幂（且最小 32）；如果发现补到 2 的幂会浪费 \textbf{至少 32 列}（说明距离最近的 32 倍数其实近得多，或者干脆只差一点点），就改为向上取到 \textbf{32 的倍数}。代入几个 $d$ 值算清楚：
+
+\begin{table}[htbp]
+\centering
+\caption{\fn{init_training} 中 \fn{d_pad} 规则的实例演算}
+\label{tab:dpad-table}
+\small
+\begin{tabular}{ccccl}
+\toprule
+输入 $d$ & \fn{next_power_of_2(d)} & 差值 $d_{\text{pad}} - d$ & 最终 \fn{d_pad} & \fn{D_CHUNKS} \\
+\midrule
+20 & 32（被 max(32,...) 抬到 32） & 12 & 32 & 1 \\
+32 & 32 & 0 & 32 & 1 \\
+60 & 64 & 4（$< 32$，保持 2 的幂） & 64 & 2 \\
+90 & 128 & 38（$\ge 32$，改为 32 倍数） & 96 & 3 \\
+96 & 128 & 32（$\ge 32$！注意恰好 32 也触发） & 96 & 3 \\
+128 & 128 & 0 & 128 & 4 \\
+130 & 256 & 126（$\ge 32$） & 160 & 5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+其中 $d=96$ 时 \fn{128-96=32} 满足 $\ge 32$，算出的 $((96+31)//32)*32 = 3*32 = 96$，结果仍然正确是 96（没有因为触发分支而改变值）。这个设计的目的是\textbf{在避免无谓填充太多零列的同时，保证 \fn{d_pad} 永远是 32 的倍数}（2 的幂本身 $\ge 32$ 当然也是 32 的倍数），使得 \fn{self.d_pad // 32} 整除无余数。
+
+随后第 93--106 行：
+\begin{itemize}
+  \item \texttt{self.\_\allowbreak{}dummy = torch.zeros(1, dtype=torch.float32, device=x.device)}；
+  \item \texttt{self.x\_\allowbreak{}fp32 = x.to(dtype=torch.float32).contiguous()}：保存 FP32 主副本（如果 \fn{x} 本来就是连续 FP32，\fn{.to} 和 \fn{.contiguous} 都是返回自身视图，不复制！）；
+  \item 计算 \texttt{self.stat, self.aux}；\texttt{self.x\_\allowbreak{}dev = self.\_\allowbreak{}pad(...)}；
+  \item 若 \texttt{x\_\allowbreak{}dev\_\allowbreak{}fp32 is not None}（只有外部手动先赋了非 None 值才可能走到，正常流程走不到）重新 pad 一次；
+  \item \texttt{cross\_\allowbreak{}split = self.split\_\allowbreak{}n\_\allowbreak{}override or self.auto\_\allowbreak{}split(self.block\_\allowbreak{}size, self.n, self.device)}：注意 Python 的 \fn{or} 短路逻辑——如果 \fn{split_n_override} 是 \fn{None} 或 \fn{0}（\fn{0} 是 falsy），就自动算；若用户传了正整数（如 16），cross 方向强制使用它。\texttt{state\_\allowbreak{}split = self.auto\_\allowbreak{}split(self.n, self.block\_\allowbreak{}size, self.device)} 则\textbf{不受 \fn{split_n_override} 影响}；
+  \item 预建两组 buffer：\fn{"cross"} 键预分配 \fn{partial} 形状 $(\text{cross\_split}, b, n_{\text{target}})$，\fn{"state"} 键预分配形状 $(\text{state\_split}, N, n_{\text{target}})$（存为 \texttt{self.partial\_\allowbreak{}out, self.cross\_\allowbreak{}out} 和 \texttt{self.state\_\allowbreak{}partial, self.state\_\allowbreak{}out}——注意变量命名里 \fn{partial_out} 存的是 partial 缓冲，\fn{cross_out} 存的才是归约后的 out 缓冲！）。
+\end{itemize}
+
+\subsection{\fn{_get_buffer} 与 \fn{auto_split}（第 109--130 行）}
+\texttt{\_\allowbreak{}get\_\allowbreak{}buffer(self, key, rows, n\_\allowbreak{}target, split)}：缓存字典的键是五元组 \texttt{(key, rows, n\_\allowbreak{}target, split, self.device.index)}。若不存在则分配：
+\begin{itemize}
+  \item \texttt{partial = torch.empty((split, rows, n\_\allowbreak{}target), dtype=torch.float32, device=self.device)}（用 \fn{torch.empty} 未初始化内存而非 \fn{zeros}——因为 kernel 会对每个有效位置写入 \fn{acc}，用不到的部分从不读取，用 \fn{empty} 省去初始化清零 kernel！）；
+  \item 仅当 \fn{split > 1} 时才分配 \texttt{out = torch.empty((rows, n\_\allowbreak{}target), ...)}，否则 \fn{out = None}（省掉 \fn{split==1} 时永远用不到的输出缓冲）。元组 \fn{(partial, out)} 存入字典并返回。
+\end{itemize}
+\begin{caveatbox}[缓冲缓存的两个边界事实]
+（1）字典没有容量上限或淘汰策略（非 LRU）：普通训练只固定用 \fn{"cross"} 和 \fn{"state"} 两组键，占用固定。但在通用 \fn{kernel_matvec} 里键含具体的 \texttt{x\_\allowbreak{}i.size(0), x\_\allowbreak{}j.size(0)} 形状，若调用者用大量不同预测集形状反复调用 \fn{kernel_matvec}，每种形状都会往 \fn{_buffers} 里塞一份永久保留的 \fn{partial}，显存会缓慢累积（重启模型或删 backend 释放）。
+（2）\fn{block_cross} 里当传入的 \texttt{values.size(1) != self.n\_\allowbreak{}target} 时（\src{flash.py:195-198}），会用 \texttt{key = ("cross\_\allowbreak{}dynamic", self.block\_\allowbreak{}size)} 和 \texttt{rows = self.block\_\allowbreak{}size} 另外取 buffer，同时把 \fn{n_target} 维度用实际 \fn{values.size(1)} 传给 \fn{_launch}——这样即使调用者传入列数与构造时不一样的 \fn{values} 也不会撑爆预分配的 \fn{partial} 最后一维。而 \fn{partial} 的第二维预分配为 \fn{self.block_size}，当 \texttt{n\_\allowbreak{}rows = end - start} 小于 \fn{block_size}（比如尾块或小块）时，\fn{_launch} 返回的是 \texttt{partial[:, :n\_\allowbreak{}rows]} 或 \fn{out[:n_rows]}（只取前 \fn{n_rows} 行），因此形状始终正确；kernel 内的写回偏移用 \texttt{out\_\allowbreak{}rows = self.block\_\allowbreak{}size} 作为行跨度也恰好与 \texttt{partial.shape[1] = block\_\allowbreak{}size} 一致！
+\end{caveatbox}
+
+\texttt{auto\_\allowbreak{}split(n\_\allowbreak{}rows, n\_\allowbreak{}cols, device)}（第 123--130 行）在第 \ref{sec:split-n} 节已经详细推导过公式与 \texttt{ratio.bit\_\allowbreak{}length()-1} 位运算，这里补充两个代码细节：\fn{triton.cdiv(x, y)} 是 Python 静态整数函数，返回 \fn{(x + y - 1) // y}（无 GPU kernel 开销）；\texttt{sms = torch.cuda.get\_\allowbreak{}device\_\allowbreak{}properties(device).multi\_\allowbreak{}processor\_\allowbreak{}count} 每次调用都查设备属性结构体（CPU 端属性查询，开销微秒级，不在 GPU kernel 计时的事件区间内，因为它在 \fn{_launch} 之前执行）。
+
+\subsection{\fn{_launch}（第 132--188 行）}
+这是把张量喂给 Triton 的核心函数。参数列表里 \fn{n_rows} 是逻辑有效行数（用于 mask 和切片返回），\fn{out_rows} 是 \fn{partial} 缓冲第二维的物理宽度（用于地址步长计算）。
+
+\begin{lstlisting}
+n_c_tiles = triton.cdiv(n_cols, 64)
+grid = (triton.cdiv(n_rows, 64), split, n_target)
+launcher = _flash_dot_matvec_kernel
+extra = {"D_CHUNKS": self.d_pad // 32, "BLOCK_D": 32}
+self.last_compiled = launcher[grid](
+    r, c, values, r_stat, c_stat, r_aux, c_aux, partial,
+    n_rows, n_cols, out_rows, n_target,
+    self.gamma, self.d_pad, n_c_tiles, r_index_offset, c_index_offset,
+    BLOCK_R=64, BLOCK_C=64, SPLIT_N=split,
+    KERNEL_TYPE=self.kernel_type, ARC_ORDER=self.arc_order,
+    ALLOW_TF32=self.allow_tf32, SELF_GRAM=self_gram,
+    num_warps=self.num_warps, num_stages=self.num_stages, **extra,
+)
+if split == 1:
+    return partial[0, :n_rows]
+torch.sum(partial[:, :n_rows], dim=0, out=out[:n_rows])
+return out[:n_rows]
+\end{lstlisting}
+\begin{itemize}
+  \item grid 的第一维用的是 \texttt{triton.cdiv(n\_\allowbreak{}rows, 64)}（按有效行数切行块），不是按物理 \fn{out_rows} 切——尾块不满 64 的部分由 \fn{row_mask} 在 kernel 内屏蔽。
+  \item 前 15 个位置参数与 kernel 函数签名里前 15 个非 constexpr 参数（到 \fn{c_index_offset} 为止）\textbf{严格按位置一一对应}：可以核对 \src{triton_dot.py:7-24} 与上面 \fn{r, c, values, ...} 的顺序完全一致。剩下的参数用关键字形式传入 constexpr 和 launch options。Triton 的 \texttt{launcher[grid](...)} 语法中，方括号里的 \fn{grid} 是三元组时直接作为 3D grid，不需要写成 \fn{(grid,)}。
+  \item \texttt{torch.sum(partial[:, :n\_\allowbreak{}rows], dim=0, out=out[:n\_\allowbreak{}rows])}：当 \fn{split > 1} 时把 $(S, n_{\text{rows}}, m)$ 沿第 0 维求和写入预分配的 \fn{out} 切片（用 \fn{out=} 避免新分配输出张量）。当 \fn{split == 1} 直接返回 \texttt{partial[0, :n\_\allowbreak{}rows]} 视图——注意返回视图意味着调用者如果原地修改返回的 Tensor（比如 \fn{.add_()}），会写进 \fn{self.state_partial} 缓冲里！不过在 Joker 的实际用法中 \texttt{self.beta.add\_\allowbreak{}(update)} 是把返回的 \fn{update} 当只读源加到 \fn{beta} 里，不会修改 \fn{update}，所以是安全的。
+\end{itemize}
+
+\subsection{\fn{block_cross} 与 \fn{block_update}（第 190--243 行）}
+把两者的参数对照表列出来，最能看清“同一个 kernel 双向复用”的巧妙之处：
+
+\begin{table}[htbp]
+\centering
+\caption{\fn{block_cross} 与 \fn{block_update} 传给 \fn{_launch} 的参数对照}
+\label{tab:cross-vs-update}
+\small
+\begin{tabularx}{\linewidth}{L{3.0cm}YY}
+\toprule
+参数 & \texttt{block\_\allowbreak{}cross(start, end, values)} & \texttt{block\_\allowbreak{}update(start, end, delta)} \\
+\midrule
+\fn{r}（行侧坐标） & \texttt{self.x\_\allowbreak{}dev[start:end]}（块内行） & \fn{self.x_dev}（全量行） \\
+\fn{c}（列侧坐标） & \fn{self.x_dev}（全量列） & \texttt{self.x\_\allowbreak{}dev[start:end]}（块内列） \\
+\fn{r_stat} / \fn{r_aux} & \texttt{self.stat[start:end]}（及 aux 切片） & \fn{self.stat}（全量） \\
+\fn{c_stat} / \fn{c_aux} & \fn{self.stat}（全量） & \texttt{self.stat[start:end]}（及 aux 切片） \\
+\fn{n_rows} & \texttt{n\_\allowbreak{}rows = end - start}（$\le b$） & \fn{self.n}（全量 $N$） \\
+\fn{n_cols} & \fn{self.n}（全量 $N$） & \fn{end - start}（块内 $\le b$） \\
+\fn{out_rows} & \fn{self.block_size}（$b$） & \fn{self.n}（$N$） \\
+\fn{split} & \texttt{override or auto\_\allowbreak{}split(block\_\allowbreak{}size, n)} & \texttt{auto\_\allowbreak{}split(n, block\_\allowbreak{}size)}（通常 1） \\
+\fn{SELF_GRAM} & \fn{True} & \fn{True} \\
+\fn{r_index_offset} / \fn{c_index_offset} & \texttt{r\_\allowbreak{}index\_\allowbreak{}offset=start}, c=0 & \fn{r_index_offset=0}, \texttt{c\_\allowbreak{}index\_\allowbreak{}offset=start} \\
+对角命中条件 & \texttt{rows + start == cols}（全局行=全局列） & \texttt{rows == cols + start}（全局行=全局列） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+看最后两行：两个方向虽然切的位置不同，但比较的都是“该元素是否落在原始大核矩阵的全局主对角线上”。例如 \fn{block_update} 计算 $K_{:,B}\Delta$，行下标 $i = \text{rows}$ 是全局行号，列下标 $j = \text{cols} + \text{start}$ 是全局列号——当 $i = j$ 时，该位置正是全局核矩阵主对角线在 $(i, B)$ 范围内的元素，覆写成精确自相关值后再乘上对应块的 $\Delta\alpha_j$ 累加进去。注意两点：
+\begin{itemize}
+  \item 因为 \fn{block_update} 返回的是 $K_{:,B}\Delta$（\textbf{不是} $\Kmat \alpha$ 增量里的对角误差来源以外的部分，只是其中一块 $B$ 列的乘积），对角覆写影响的是这个增量矩阵乘中对应 $i \in B$ 的那几行元素，使得这些行上的增量计算不受 BF16 对角近似影响；
+  \item 在 \fn{r_aux} 参数上代码写了三元表达式 \texttt{self.aux[start:end] if self.kernel\_\allowbreak{}type == 3 else self.aux}（第 205, 233 行）——非 ArcCos 时不浪费一次张量切片视图创建，直接传完整的 \fn{self.aux}（反正 kernel 里 dummy/aux 根本不会被 load）。
+  \item 两函数开头都有 \texttt{values = values.\allowbreak{}contiguous()} 或 \texttt{delta = delta.\allowbreak{}contiguous()}：保证 \fn{v_ptr} 按行主序 \fn{stride = n_targets} 连续排布（因为 kernel 地址公式写死了 \texttt{cols * n\_\allowbreak{}targets + target}，没有传入 \fn{v} 的动态 stride，所以必须保证输入连续——这就是必须调 \fn{.contiguous()} 的原因！同理 \fn{r} 和 \fn{c} 都是 \fn{self.x_dev} 的连续行区间切片或自身，行主序连续 \fn{stride = d_pad}，与 \texttt{d\_\allowbreak{}stride = self.d\_\allowbreak{}pad} 匹配）。
+\end{itemize}
+
+\subsection{通用 \fn{kernel_matvec}（第 245--291 行）}
+这个方法供 \fn{Joker.predict}（预测任意新样本 \fn{x}）和精度测试脚本调用，输入是任意坐标 \fn{x_i, x_j} 而不是内部缓存的 \fn{x_dev}。逐段看：
+\begin{enumerate}
+  \item \texttt{squeeze = v\_\allowbreak{}j.dim() == 1}：若用户传一维向量 \fn{v_j}（形状 $(n,)$），先 \fn{unsqueeze(1)} 变成 $(n, 1)$，函数最后再用 \fn{result.squeeze(1)} 还原形状，做到对 1D 和 2D 输入都友好。
+  \item 回退保护（第 249--251 行）：\texttt{if not x\_\allowbreak{}i.is\_\allowbreak{}cuda or x\_\allowbreak{}i.dtype == torch.float64 or v\_\allowbreak{}j.dtype == torch.float64:}——不在 GPU 或任一输入为 FP64 时，直接委托底层核 \texttt{self.kernel.kernel\_\allowbreak{}matvec}（走 KeOps/dense），返回前按需 \fn{squeeze}。这保证了高精度 FP64 路径绝不经过低精度 Triton 算子。
+  \item 把 \fn{x_i, x_j} 转成连续 FP32 再算 \fn{_stats}；临时保存 \texttt{old\_\allowbreak{}n, old\_\allowbreak{}d, old\_\allowbreak{}pad}，然后设 \texttt{self.d = x\_\allowbreak{}i.size(1)} 和 \texttt{self.d\_\allowbreak{}pad = max(32, ((self.d + 31) // 32) * 32)}。
+    \begin{caveatbox}[细节核对：\fn{kernel_matvec} 与 \fn{init_training} 的 \fn{d_pad} 写法不同但结果等价]
+第 258 行写的是 \texttt{max(32, ((self.\allowbreak{}d + 31) // 32) * 32)}（直接向上取 32 的整数倍），而 \fn{init_training} 第 90--92 行先取 \fn{next_power_of_2} 再判断差值。可以严格证明二者对所有整数 $d \ge 1$ 结果完全相同：因为 2 的幂 $P \ge 32$ 必然也是 32 的倍数；当 $P - d < 32$（含 $d=P$）时，$d$ 与 $P$ 之间没有别的 32 倍数，所以向上取 32 倍数的结果恰好就是 $P$；当 $P - d \ge 32$ 时，\fn{init_training} 分支本身就直接改成了 \fn{((d+31)//32)*32}。因此 \fn{init_training} 的结果等价于“不小于 $d$ 的最小 32 倍数（且至少 32）”。作者只是两处写了等价的表达式，不存在 shape 不一致。
+\end{caveatbox}
+  \item 准备 \fn{r, c}（按当前 \fn{self.storage_dtype} pad）、统计量和 \fn{values}（转 FP32 连续），\texttt{split = self.auto\_\allowbreak{}split(x\_\allowbreak{}i.size(0), x\_\allowbreak{}j.size(0), x\_\allowbreak{}i.device)}（通用 matvec 总是用 \fn{auto_split}，忽略 \fn{split_n_override}）。
+  \item \texttt{\_\allowbreak{}get\_\allowbreak{}buffer(("generic", x\_\allowbreak{}i.size(0), x\_\allowbreak{}j.size(0)), x\_\allowbreak{}i.size(0), values.size(1), split)}：按行列尺寸建 key 缓存。
+  \item \texttt{self\_\allowbreak{}gram = (x\_\allowbreak{}i is x\_\allowbreak{}j)}：同样用对象身份判断是否同一个张量（预测时传入不同的查询集和训练集 \fn{x_sv}，\fn{x_i is x_j} 为 \fn{False}，不会误写对角线！）。
+  \item 调 \texttt{\_\allowbreak{}launch(..., self\_\allowbreak{}gram=self\_\allowbreak{}gram, r\_\allowbreak{}index\_\allowbreak{}offset=0, c\_\allowbreak{}index\_\allowbreak{}offset=0)}（偏移量用默认 0，因为只有 \fn{x_i is x_j} 时才开对角特判，此时两者起点本来就在同一份坐标上），随后恢复 \texttt{self.n, self.d, self.d\_\allowbreak{}pad = old\_\allowbreak{}n, old\_\allowbreak{}d, old\_\allowbreak{}pad} 再返回结果。这里的恢复语句没有包在 \fn{try/finally} 中，由此形成一个与行跨度相关的异常安全风险：\fn{_launch} 用 \fn{self.d_pad} 计算 \fn{D_CHUNKS} 和 \fn{d_stride}，而 \fn{block_cross} 与 \fn{block_update} 复用的 \fn{x_dev} 按训练时的 \fn{d_pad} 分配。若某次 \fn{kernel_matvec} 用不同维度 \fn{d} 调用且 \fn{_launch} 中途因 OOM 等异常退出，\fn{self.d_pad} 会停留在临时值，之后调用 \fn{block_cross} 就会按错误行跨度索引 \fn{x_dev}。正常返回时数值总会恢复，现有测试也都在同一 \fn{d} 下运行，故未触发该分支；将备份与恢复包进 \fn{try/finally} 即可消除这一隐患。
+\end{enumerate}
+
+\subsection{\fn{dense_block}、精度切换与兼容接口（第 293--324 行）}
+\begin{itemize}
+  \item \texttt{dense\_\allowbreak{}block(start, end)}：保存全局 \texttt{torch.backends.cuda.matmul.allow\_\allowbreak{}tf32}，置为 \fn{False}，在 \fn{try} 里用 \texttt{self.x\_\allowbreak{}fp32[start:end]} 调底层核 \texttt{self.kernel(x\_\allowbreak{}blk, x\_\allowbreak{}blk)}（底层核的 \fn{__call__} 全部是 PyTorch 算子，其中 \fn{x @ y.t()} 和 \fn{addmm_} 在关 TF32 后走严格 FP32 SGEMM），\fn{finally} 恢复原值。返回的是\textbf{新分配的 FP32 张量}（因为底层 \fn{__call__} 每次新建矩阵），因此外层缓存它、对它做 \fn{K_blk @ alpha} 或传给求解器做 \fn{K.clone()} 都很安全。
+  \item \texttt{prepare\_\allowbreak{}precision\_\allowbreak{}switch()}：\texttt{self.x\_\allowbreak{}dev\_\allowbreak{}fp32 = self.\_\allowbreak{}pad(self.x\_\allowbreak{}fp32, torch.float32)}（显式预分配）。
+  \item \texttt{switch\_\allowbreak{}precision(storage\_\allowbreak{}dtype, allow\_\allowbreak{}tf32=True)}（第 305--312 行）：如果切到 \fn{torch.float32} 且 \fn{x_dev_fp32 is None}，先调 \texttt{prepare\_\allowbreak{}precision\_\allowbreak{}switch()} 补齐缓冲；更新 \fn{self.storage_dtype} 和 \fn{self.allow_tf32}；若新 \texttt{storage\_\allowbreak{}dtype == torch.float32} 直接让 \texttt{self.x\_\allowbreak{}dev = self.x\_\allowbreak{}dev\_\allowbreak{}fp32}（\textbf{共享同一个 Tensor 对象}，所以单测能断言 \fn{data_ptr()} 相等）；若切回低精度则用 \fn{x_fp32} 重新 \fn{_pad} 一份对应精度的张量（覆盖 \fn{x_dev} 引用）。注意原来的 \fn{stat} 和 \fn{aux} 不变（它们本来就是 FP32 计算的范数统计量，依然有效）。
+  \item \fn{init_inexact} 和 property \fn{apply_inexact_map} 都委托给底层 \fn{self.kernel}，纯粹是为了让这个类在接口上看起来跟 \fn{KernelBase} 子类一样。
+  \item \texttt{FlashRBFBackend(FlashDotKernelBackend)}（第 322--324 行）只有 3 行：构造器签名 \texttt{\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(self, gamma=1.0, **kwargs)} 直接 \texttt{super().\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(KeRBF(gamma), **kwargs)}，方便测试或外部调用方只想用一个 RBF 后端而不想先手动 new \fn{KeRBF}。当前仓库内没有任何生产代码引用这个子类。
+\end{itemize}
+
+\section{一个完整的 shape 追踪实例：从 Python 调用到 GPU 写回}
+
+为了检验你是否真正读懂了这一章，我们跟踪一次具体的 \texttt{block\_\allowbreak{}update(start=4096, end=6144, delta)}（设 $N = 463{,}715$，$b = 2048$，$d = 90$，\fn{n_target}$=1$，BF16 存储）的完整数据旅程：
+
+\begin{enumerate}
+  \item 外层 \fn{Joker._update_beta} 传入 \texttt{delta = new\_\allowbreak{}alpha - old\_\allowbreak{}alpha}，形状 $(2048, 1)$，FP32。
+  \item \fn{block_update} 第 219 行 \fn{delta.contiguous()}（已连续）。第 220 行算 \texttt{split = auto\_\allowbreak{}split(463715, 2048, device)}：\fn{row_tiles = 7246}，\texttt{ratio = max(1, 512//7246) = 1}，\fn{split = 1}。第 221 行取出预分配的 \fn{state_partial}（形状 $(1, 463715, 1)$）和 \fn{state_out = None}；\texttt{delta.size(1) == self.n\_\allowbreak{}target} 都为 1，不换动态 buffer。
+  \item \fn{_launch} 收到参数：\fn{n_rows = 463715}、\fn{n_cols = 2048}、\fn{n_target = 1}、\fn{out_rows = 463715}、\fn{r_index_offset = 0}、\texttt{c\_\allowbreak{}index\_\allowbreak{}offset = 4096}。计算 \texttt{n\_\allowbreak{}c\_\allowbreak{}tiles = cdiv(2048, 64) = 32}，\texttt{grid = (cdiv(463715, 64), 1, 1) = (7246, 1, 1)}。
+  \item Triton kernel 中某一个具体 CTA，比如 \texttt{pid\_\allowbreak{}r = 100, pid\_\allowbreak{}s = 0, target = 0}：
+    \begin{itemize}
+      \item \texttt{rows = 6400 + [0..63]} $= [6400, \dots, 6463]$，全部小于 $463{,}715$，所以 \fn{row_mask} 全为 \fn{True}；\fn{r_stat} 一次加载这 64 个全量样本的范数统计量。
+      \item \texttt{tile\_\allowbreak{}start = 0, tile\_\allowbreak{}end = 32}（因为 \texttt{base\_\allowbreak{}tiles = 32 // 1 = 32, remainder = 0}）。这个 CTA 要循环 32 个列块，处理全部 2048 个选中列样本（对应全局列下标 $4096..6143$）。
+      \item 在第 \fn{c_tile = 5} 轮：\texttt{cols = 320 + [0..63]}，\fn{col_mask} 全真。内层 \fn{d_chunk = 0, 1, 2} 三次加载：\fn{r_chunk} 地址为 \fn{x_dev} 的第 $6400..6463$ 行、第 $0..31$ / $32..63$ / $64..95$ 列（其中 $90..95$ 列是预填的 0）；\fn{c_chunk} 地址为 \fn{x_dev[start:end]}（即 \fn{x_dev} 的第 $4096 + 320 + [0..63] = 4416..4479$ 行）的对应特征列。三次 \fn{tl.dot} 累加进 \fn{dot} $(64, 64)$ 得到这 64 个全量行样本与这 64 个块内列样本的完整内积。
+      \item 用 \fn{dot} 和统计量算核值 \fn{k}（FP32，$(64, 64)$）；在 \fn{SELF_GRAM} 判断里：\texttt{(rows + 0) == (cols + 4096)}，即 $6400+i$ 是否等于 $4416 + j$？最小行号 $6400 >$ 最大列号 $4096 + 2047 = 6143$，所以对整个 \fn{pid_r = 100} 来说永远不相等（对角线 $i = j \in [4096, 6144)$ 落在 \fn{pid_r = 64..95} 那些行块里，在那里对角特判才会真正生效！）。
+      \item 加载 \fn{values}（第 $320..383$ 个块内 \fn{delta} 值），\texttt{acc += tl.\allowbreak{}sum(k * values[None, :], axis=1)}。
+      \item 32 个列块全部循环完后，\fn{acc}（64 个浮点数）写到 \texttt{partial\_\allowbreak{}ptr + ((0 * 463715 + rows)*1 + 0)}，即 \texttt{state\_\allowbreak{}partial[0, 6400:6464, 0]}。
+    \end{itemize}
+  \item Host 侧 \fn{split == 1}，直接返回视图 \texttt{partial[0, :463715]}——形状 $(463715, 1)$ 的 FP32 张量，\textbf{全程只启动了一个 Triton kernel，没有任何求和 kernel，也没有分配任何新的 \fn{partial} 内存}。
+  \item \fn{Joker._update_beta} 拿到这个结果，执行 \texttt{self.beta.add\_\allowbreak{}(update)}，完成 $\beta$ 的全局增量刷新。
+\end{enumerate}
+
+一次 \fn{block_update} 从 host 侧切片、\fn{auto_split} 选参、kernel 内 tile 循环到写回累加的完整链路已经闭合。精确核的 $\Kmat_{BB}$ 与 \fn{K_grad_rest} 准备好之后，内层求解器如何根据损失函数构造并求解块目标，由第 \ref{ch:criterion} 章和第 \ref{ch:optimizer} 章接续。

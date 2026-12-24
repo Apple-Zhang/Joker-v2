@@ -1,0 +1,1170 @@
+\chapter{基于算法搭建的 GPU Infra：设计原理与加速机制}
+\label{ch:infra}
+
+第 \ref{ch:original} 章定位的瓶颈分布在四个不同的系统层面：全量交叉矩阵的计算与搬运、核矩阵向量积的访存与并行规模、内层 QP 的小算子发射与同步，以及超出显存容量的特征与原始数据。本章沿一次外层迭代的四段热路径给出对应的解决机制。每项机制都按同一条逻辑展开：它消除了哪一项流量或停顿、为什么数学结果不变或误差可控、在什么条件下失效或需要回退。各机制的逐行源码在第 \ref{ch:joker-core}--\ref{ch:task-cli} 章展开。
+
+\begin{gpuprimer}[理解本章所需的五个硬件概念]
+\begin{itemize}
+  \item \textbf{SM（Streaming Multiprocessor，流多处理器）}：GPU 的独立计算核心集群，RTX 4090 有 \textbf{128 个 SM}。要让全卡跑满，任务必须能拆成足够多、数量明显超过 128 的独立线程块。
+  \item \textbf{CTA（Cooperative Thread Array，即 thread block，线程块）}：硬件调度器派发给单个 SM 的最小工作单位。一个 CTA 整体驻留在一个 SM 上；只要寄存器与 shared memory 预算允许，一个 SM 可同时驻留多个 CTA。
+  \item \textbf{Warp 与占用率（occupancy）}：CTA 内部按 32 线程一组的 \textbf{warp} 执行 SIMT 指令。驻留 warp 越多，调度器越能在某个 warp 等待显存数据时切换到其他就绪 warp，把访存延迟藏起来。
+  \item \textbf{计算单元分工}：\textbf{CUDA Core} 执行标量浮点乘加；\textbf{Tensor Core} 一条指令完成一个小矩阵块的乘加 $D = AB + C$，对 BF16/FP16 输入吞吐最高，但要求二维对齐的块形状；\textbf{SFU（特殊函数单元）}负责 $\exp_2$、$\sqrt{}$ 等超越函数，吞吐低于普通乘法。
+  \item \textbf{异步队列、Stream 与 Event}：CPU 发射 kernel 后不会自动等待执行完成；在 Python 中用 \fn{.item()} 或 \fn{bool(t)} 读取 GPU 标量会迫使 CPU 等待队列排空。同一 CUDA Stream 内的任务顺序执行，不同 Stream 可并发；Event 是插在流上的同步标记，可让一条流等待另一条流而不阻塞 CPU。
+\end{itemize}
+更详细的硬件图解与算例见附录 \ref{app:gpu}。
+\end{gpuprimer}
+
+\section{整体分层架构与一外层步的四段流水线}
+
+\src{joker-v2} 的 Infra 可以画成五层。上层算法（块坐标下降）只跟中间一层的抽象接口打交道，底层硬件优化被封装在后端内部。
+
+\begin{figure}[htbp]
+\centering
+\resizebox{0.96\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\small,
+  layer/.style={draw=blue!50!black, fill=blue!5, rounded corners=3pt, text width=15.2cm, minimum height=1.15cm, align=left, inner sep=6pt}
+]
+\node[layer] (l1) {\textbf{L1 实验与任务层}\quad \src{experiments.py} / \src{run_config.py} / \src{task/task.py}：CLI 参数解析、NPZ 数据加载与标准化、\fn{gamma} 估计、计时口径与 JSON 输出};
+\node[layer, below=0.28cm of l1] (l2) {\textbf{L2 外层 DBCD 模型层}\quad \src{joker.py}：\fn{Joker}（精确核，维护 $\alpha$ 与 $\beta=\Kmat\alpha$）与 \fn{InexactJoker}（RFF，维护 $\alpha$ 与 $\thv_{\text{feat}}$，支持 out-of-core）};
+\node[layer, below=0.28cm of l2, fill=green!5, draw=green!45!black] (l3) {\textbf{L3 算子与求解器抽象层}\quad 核后端：\texttt{FlashDotKernelBackend}（Triton）/ KeOps / PyTorch dense \quad | \quad 块求解器：\fn{SuperADMMOptimizer}（Cholesky / Graph / Eager）\quad | \quad 损失：\fn{DualCriterion}};
+\node[layer, below=0.28cm of l3, fill=orange!5, draw=orange!50!black] (l4) {\textbf{L4 执行加速层}\quad 手写 Triton kernel（\fn{tl.dot} Tensor Core + epilogue 融合）\quad | \quad \fn{torch.compile}（Inductor 融合 PCG 向量算子）\quad | \quad CUDA Graph（window 回放）\quad | \quad cuBLAS / Cholesky};
+\node[layer, below=0.28cm of l4, fill=purple!5, draw=purple!45!black] (l5) {\textbf{L5 数据搬运与硬件层}\quad \src{data/prefetch.py}：2 块 pinned 内存 + 2 块 GPU buffer + worker 线程 + \fn{copy_stream}/\fn{compute_stream} + CUDA Event\quad $\longrightarrow$ RTX 4090（128 SMs，24 GB）};
+\draw[-{Stealth}, thick] (l1.south) -- (l2.north);
+\draw[-{Stealth}, thick] (l2.south) -- (l3.north);
+\draw[-{Stealth}, thick] (l3.south) -- (l4.north);
+\draw[-{Stealth}, thick] (l4.south) -- (l5.north);
+\end{tikzpicture}%
+}
+\caption{Joker-v2 的五层 Infra 架构}
+\label{fig:arch-layers}
+\end{figure}
+
+在外层训练热路径 \texttt{Joker.\_\allowbreak{}fit\_\allowbreak{}one\_\allowbreak{}block}（\src{src/joker.py:372-428}）中，每一步严格按图 \ref{fig:four-stages} 的四段执行。四段中哪一段真正调用 Triton kernel，取决于全局缓存 $\beta$ 的存在（\ref{sec:outer-infra} 节将结合 profiler 标签进一步核对）：
+
+\begin{shapebox}[训练热路径一步里的真实计算（$b=2048$）]
+\begin{enumerate}
+  \item \textbf{取块核矩阵 $\Kmat_{BB}$（\fn{gram}）}：Flash 后端直接调 \texttt{dense\_\allowbreak{}block(start, end)} 物化 $(b, b)$ 的严格 FP32 稠密矩阵。
+  \item \textbf{算块外梯度常数项（\fn{kgrad}）}：Flash 下执行 \texttt{K\_\allowbreak{}grad\_\allowbreak{}rest = self.beta.narrow(0, start, b) - K\_\allowbreak{}blk @ alpha}——只是一次 $2048 \times 2048$ 乘 $2048 \times m$ 的小 GEMM 加减法，\textbf{并没有调用 Triton 的 \fn{block_cross}}。
+  \item \textbf{解块子问题（\fn{optim.minimize}）}：MSE 走 Cholesky；Huber/SVM 走缓存的 CUDA Graph（\fn{GraphedDWADMM}）；LogLoss 外层多包几轮二次化。
+  \item \textbf{更新全局状态（\fn{_update_model} $\to$ \fn{block_update}）}：Flash 下调用 Triton kernel 计算 $K_{:,B}\,\Delta\alpha_B$，形状为 $(N, b) \times (b, m)$ 的增量 matvec，结果加进 \fn{self.beta}。
+\end{enumerate}
+所以，\src{bench_kernels.py} 测出的 \fn{block_cross} 延迟（$1.89$ ms）是\textbf{交叉矩阵乘向量的独立微基准}，而在正式 MSD 训练热路径里，每步真正执行的 Triton kernel 是 \fn{block_update}（25 步稳态恰好 25 次调用，nsys 平均每次 $1.3004$ ms）。因此微基准表中的 \fn{block_cross} 延迟不能直接当成训练每步的 Triton 耗时。
+\end{shapebox}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=3pt, text width=3.55cm, minimum height=2.7cm, align=center, inner sep=5pt},
+  arr/.style={-{Stealth}, thick, color=blue!50!black}
+]
+\node[box, fill=blue!6] (b1) {\textbf{阶段 1：块核矩阵}\\（标签 1 K\_BB）\\[2pt]\fn{gram(block)}\\Flash: \fn{dense_block}\\$K_{BB}$，形状 $(b,b)$，FP32\\严格关 TF32};
+\node[box, fill=blue!6, right=0.65cm of b1] (b2) {\textbf{阶段 2：块外交叉项}\\（标签 2 CROSS）\\[2pt]\texttt{kgrad - K\_\allowbreak{}blk @ alpha}\\[2pt]$\beta_B - K_{BB}\alpha_B$\\$\approx K_{B, -B}\alpha_{-B}$\\形状 $(b,m)$，FP32};
+\node[box, fill=orange!8, right=0.65cm of b2] (b3) {\textbf{阶段 3：内层块求解}\\（标签 3 DWADMM）\\[2pt]\fn{optim.minimize}\\输入 $K_{BB}$, $K_{grad\_rest}$\\MSE: Cholesky\\Huber/SVM: CUDA Graph\\Log: SQP + QP};
+\node[box, fill=green!8, right=0.65cm of b3] (b4) {\textbf{阶段 4：状态更新}\\（标签 4 STATE\_UPDATE）\\[2pt]\fn{_update_model}\\$\Delta = \alpha_B^{new} - \alpha_B$\\Flash: \fn{block_update}\\计算 $K_{:,B}\Delta$（Triton）\\$\beta \mathrel{+}= K_{:,B}\Delta$，更新 $\alpha_B$};
+\draw[arr] (b1) -- (b2);
+\draw[arr] (b2) -- (b3);
+\draw[arr] (b3) -- (b4);
+\end{tikzpicture}%
+}
+\caption{Joker-v2 单个外层迭代的四段数据流与真实张量形状}
+\label{fig:four-stages}
+\end{figure}
+
+\section{算子抽象与后端分派 Infra}
+
+\subsection{统一的核接口契约}
+\src{joker-v2} 的核设计有一个清晰原则：\textbf{外层优化代码不关心核是用 KeOps 算的、PyTorch dense 算的还是 Triton 算的，只调用几个固定名字的方法}。这套契约由 \fn{KernelBase}（\src{src/kernels/kernel.py:61-114}）定义，Flash 后端虽然\textbf{不继承} \fn{KernelBase}（它直接定义为独立类 \texttt{FlashDotKernelBackend}），但刻意实现了同名方法：
+
+\begin{table}[htbp]
+\centering
+\caption{核后端对外统一的接口方法及各自实现}
+\label{tab:kernel-interface}
+\small
+\begin{tabularx}{\linewidth}{L{3.4cm}L{4.4cm}Y}
+\toprule
+方法 / 属性 & 调用位置与返回 shape & Flash 后端 \texttt{FlashDotKernelBackend} 的对应实现 \\
+\midrule
+\fn{__call__(x, y)} & 返回稠密核矩阵 $(n_i, n_j)$ & 直接转发 \fn{self.kernel(x, y)}（严格底层核函数，\src{flash.py:57-58}） \\
+\texttt{kernel\_\allowbreak{}matvec(x\_\allowbreak{}i, x\_\allowbreak{}j, v\_\allowbreak{}j)} & 计算 $K(x_i, x_j) v_j$，返回 $(n_i, n_{\text{target}})$ & 走 Triton \texttt{\_\allowbreak{}flash\_\allowbreak{}dot\_\allowbreak{}matvec\_\allowbreak{}kernel}；FP64 或非 CUDA 回退底层核（\src{flash.py:245-291}） \\
+\fn{init_inexact} / \fn{apply_inexact_map} & RFF/Fastfood 特征映射初始化与调用 & 直接委托给底层 \fn{self.kernel}（\src{flash.py:314-319}，保持鸭子类型兼容） \\
+\fn{name}, \fn{gamma}, \fn{__str__}/\fn{__repr__} & 日志打印与配置标识 & 沿用底层核的 \fn{name}、\fn{gamma}，repr 额外显示 storage dtype 与 TF32 开关 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+此外，针对精确核的外层专用优化接口（\fn{dense_block}、\fn{block_cross}、\fn{block_update}）只在 Flash 后端定义。外层用 \texttt{isinstance(self.\allowbreak{}kernel, FlashDotKernelBackend)} 判断（\src{src/joker.py:146,168,180,337}）来决定走哪条专用路径。这种“通用方法鸭子类型兼容 + 专用快路径 \fn{isinstance} 分派”的组合，使 KeOps/dense 后端沿用原有接口，同时允许 Flash 后端维护自己的坐标缓存与预分配缓冲。
+
+\subsection{\fn{kernel_matvec} 的三级分派与 KeOps 的位置}
+\label{sec:keops-design}
+非 Flash 后端（或者 Flash 遇到 FP64 回退时）调用的是 \texttt{KernelBase.kernel\_\allowbreak{}matvec}（\src{src/kernels/kernel.py:87-102}）。它的分支顺序是：
+
+\begin{lstlisting}[caption={\src{src/kernels/kernel.py:87-102} 的后端分派逻辑}, label={lst:matvec-dispatch}]
+x_i = x_i.contiguous().to(device=x_i.device, dtype=x_i.dtype)
+x_j = x_j.contiguous().to(device=x_i.device, dtype=x_i.dtype)
+v_j = v_j.contiguous().to(device=x_i.device, dtype=x_i.dtype)
+if KernelBase._use_keops and self._check_keops():
+    try:
+        return self._keops_vec_impl(x_i, x_j, v_j)
+    except (ImportError, NotImplementedError):
+        pass
+if KernelBase._use_keops:
+    try:
+        return self._fused_matvec_impl(x_i, x_j, v_j)
+    except (ImportError, NotImplementedError):
+        pass
+return self(x_i, x_j) @ v_j
+\end{lstlisting}
+
+这个分派顺序对应三层设计取舍：
+\begin{enumerate}
+  \item \texttt{KernelBase.\_\allowbreak{}use\_\allowbreak{}keops} 是一个\textbf{类级别全局开关}，默认 \fn{True}。在 \src{run_config.py:36} 里，只要调用者传了 \texttt{--kernel-backend dense} 或 \fn{--no-keops}，它就被全局设为 \fn{False}。一旦为 \fn{False}，第 2、3 步都会跳过，直接走最后一行 \texttt{self(x\_\allowbreak{}i, x\_\allowbreak{}j) @ v\_\allowbreak{}j}（先物化完整 $(n_i, n_j)$ 核矩阵再做 GEMM）。因此 ArcCos 在默认 \texttt{--kernel-backend auto}（\fn{_use_keops=True}）下与显式 \fn{dense} 走的是同一条底层矩阵物化路径：ArcCos 未实现 \fn{_keops_vec_impl}（基类抛 \texttt{NotImplementedError}），落入第 2 步 \fn{_fused_matvec_impl}，而基类该方法同样执行 \texttt{self(x\_\allowbreak{}i, x\_\allowbreak{}j) @ v\_\allowbreak{}j}。
+  \item \textbf{KeOps 为什么能做到“不物化 $\Kmat$ 还算得快”？}
+    以 RBF 的 \fn{_keops_vec_impl}（\src{kernel.py:124-132}）为例：
+    \begin{lstlisting}[style=tritoncode]
+xi = Vi(0, D); yj = Vj(1, D); pj = Vj(2, C); g = Pm(3, 1)
+d2 = ((xi - yj) ** 2).sum()
+K = (-g * d2).exp()
+result = (K * pj).sum_reduction(axis=1)
+return result(x_i, x_j, v_j, torch.tensor([self.gamma], ...))
+    \end{lstlisting}
+    \fn{Vi}、\fn{Vj}、\fn{Pm} 并不是普通的 NumPy/PyTorch 张量，而是 KeOps 的\textbf{符号变量}：\fn{Vi} 绑定行下标 $i$（第 0 组数据 $x_i$），\fn{Vj} 绑定列下标 $j$（第 1 组数据 $x_j$ 和第 2 个向量参数 $v_j$），\fn{Pm} 绑定一个标量参数（第 3 个位置参数 $\gamma$）。当你写下 \texttt{((xi - yj)**2).sum()} 时，KeOps \textbf{没有算任何数字}，只是在搭建一棵计算图（LazyTensor）。最后一行调用 \fn{result(...)} 时，KeOps 把整棵表达式树即时（JIT）编译成一个 CUDA kernel：kernel 内部按小块（tile）把数据搬进片上内存，算出这一小块的 $k(x_i, x_j)$ 后\textbf{立刻乘上 $v_j$ 累加到输出向量里}，累加完就丢弃，从头到尾从不把完整的 $b \times N$ 矩阵写进全局显存。
+
+    融合归约把峰值显存从 $O(bN)$ 降到输入与输出向量量级。Student-t 提供了一个直接对照：早期缺少 KeOps 实现时回退到稠密矩阵物化，峰值显存达 $12.7\ \text{GB}$；补上 KeOps 实现后，实测 \texttt{peak\_\allowbreak{}allocated\_\allowbreak{}bytes} 为 $186{,}598{,}400$ 字节（约 $178\ \text{MiB}$，见 \src{reports/kernel_student_keops.json}）。代价同样明确：每次调用都会构造新参数张量 \texttt{torch.\allowbreak{}tensor([self.\allowbreak{}gamma], .\allowbreak{}.\allowbreak{}.\allowbreak{})}；KeOps 面向 $Kv$ 这类归约，而 Joker 的 box-QP 内层还需要稠密的 $b \times b$ 矩阵 $\Kmat_{BB}$；此外 KeOps 符号公式按 FP32 逐维计算，吞吐不及 BF16 Tensor Core 矩阵乘。Laplace 因使用 L1 距离且不在 Flash 白名单内而留在 KeOps，RBF、Matérn-1/2、Student-t 与 ArcCos 则进入 Triton Tensor Core 路径。
+  \item \textbf{\fn{_fused_matvec_impl} 仍物化稠密矩阵}：RBF、Laplace、Student、Matérn 重写了它（如 \src{kernel.py:134-138}），用内积展开距离并原地执行 \fn{exp_}，减少了中间临时张量，但最后一步仍返回 \fn{K @ v_j}，完整稠密矩阵 \fn{K} 已写入显存。完全不物化交叉矩阵 $K$ 的只有第 1 级 KeOps 与 Flash/Triton 路径。
+\end{enumerate}
+
+\subsection{Flash 后端的启用条件与策略替换}
+在 \src{src/joker.py:63-72} 中：
+\begin{itemize}
+  \item \fn{flash_eligible} 要求同时满足四个条件：\texttt{type(self) is Joker}（必须是精确模型本身，子类 \fn{InexactJoker} 不行）、训练数据已在 CUDA 上、\texttt{dtype == torch.float32}、核类型属于白名单（\fn{KeRBF}、\fn{KeMatern12}、\fn{KeStudenT}、\fn{KeArcCos}）。
+  \item \texttt{kernel\_\allowbreak{}backend="auto"}（CLI 默认）时，满足 \fn{flash_eligible} 就用 Flash；不满足（例如 Laplace 核，或 CPU/FP64）就自动退回非 Flash 路径。
+  \item 如果调用者显式传 \texttt{--kernel-backend flash} 但不满足 \fn{flash_eligible}，构造器直接抛 \fn{ValueError}（显式报错而不静默降级）。同理，Flash 构造器内部 \fn{_kernel_type}（\src{flash.py:46-55}）对 Matern32、Laplace 等会抛 \fn{TypeError}。
+  \item 一旦启用，\texttt{self.kernel = FlashDotKernelBackend(kernel, ...).init\_\allowbreak{}training(self.x)}（\src{joker.py:105-116}）直接\textbf{替换} \fn{self.kernel} 对象。这就是策略模式（Strategy Pattern）：外层保存一个统一接口的引用，具体行为在运行时替换。
+\end{itemize}
+
+\section{精确核的状态不变量、物理洗牌与精度隔离}
+\label{sec:beta-invariant}
+
+\subsection{用 $\beta = \Kmat\alpha$ 增量不变量消去全量交叉矩阵}
+第 \ref{ch:background} 章的式 \eqref{eq:block-objective} 里，块梯度需要一个线性项 $K_{\text{grad\_rest}}$，它在数学上等于 $\Kmat_{B, -B}\alpha_{-B}$（块外所有样本对块内样本预测值的贡献）。
+
+最直接的写法是每次构造 $b \times N$ 的 $K_{B,:}$ 去乘 $\alpha$（$O(b N d)$ 的计算和 $O(b N)$ 的核值生成），再减去 $K_{BB}\alpha_B$。但如果我们在显存里常驻一个 $(N, m)$ 的 FP32 向量矩阵 $\beta = \Kmat\alpha$，那么
+\begin{equation}
+  \beta_B - \Kmat_{BB}\alpha_B = (\Kmat\alpha)_B - \Kmat_{BB}\alpha_B = \sum_{j \notin B} \Kmat_{B, j}\alpha_j = K_{\text{grad\_rest}}.
+  \label{eq:grad-rest-identity}
+\end{equation}
+代价只是\textbf{一次块内小矩阵乘 $\Kmat_{BB}\alpha_B$}（复杂度 $O(b^2 m)$，跟 $N$ 无关！）。
+
+缓存随块更新保持一致的依据是线性性：每个外层步只改第 $B$ 块，令 $\Delta\alpha$ 为仅在第 $B$ 块非零的增量，则 $\alpha^{\text{new}} = \alpha + \Delta\alpha$，于是
+\begin{equation}
+  \Kmat \alpha^{\text{new}} = \Kmat (\alpha + \Delta\alpha) = \Kmat \alpha + \Kmat_{:, B}\,\Delta\alpha_B.
+  \label{eq:beta-increment}
+\end{equation}
+因此只需算一次 $K_{:,B}\,\Delta\alpha_B$（这是一个 $(N, b)$ 乘 $(b, m)$ 的矩阵乘向量增量）加回 \fn{self.beta}，整个 $(N, m)$ 的缓存就仍然精确等于 $\Kmat \alpha^{\text{new}}$，不需要知道其余块 $\alpha_{-B}$ 是多少，也不需要构造完整的 $N \times N$ 矩阵。
+
+这笔交换的本质是\textbf{用 $O(Nm)$ 常驻显存换计算位置的转移}：$N=463{,}715, m=1$ 时缓存只占 $1.77\ \text{MiB}$，换来的是把“求梯度前的全量交叉核扫描”变成“更新后的一次列块增量刷新 $K_{:,B}\Delta\alpha_B$”。在 \src{src/joker.py:335-357} 中，\fn{_update_model} 先取 \fn{old_alpha}，调 \fn{_update_beta} 完成 $\beta \mathrel{+}= K_{:,B}\Delta\alpha_B$（Flash 路径调用 \texttt{kernel.block\_\allowbreak{}update(start, end, delta)}），最后才执行 \texttt{self.alpha[sl].copy\_\allowbreak{}(new\_\allowbreak{}alpha)}——顺序固定，因为 \fn{delta} 依赖覆盖前的 \fn{old_alpha}。非 Flash 路径也分两种情况：如果 \fn{self.x} 和 \fn{data} 同设备同 dtype，直接调一次 \fn{kernel_matvec}；如果 \fn{self.x} 在 CPU 上，则遍历 \fn{self.data_blocks} 分块把 \fn{xb} 搬到 GPU 再算并累加进 \fn{self.beta[sl]}（\src{joker.py:343-350}）。
+
+\subsection{物理洗牌 \fn{physical_shuffle}：一次重排换取连续块视图}
+外层随机抽块，而 \fn{OptimizationBlocks} 的块边界按固定下标区间划分。若随机块对应一批乱序下标，取数据就要执行 \fn{index_select} 随机 gather，既产生非连续地址，也降低缓存线利用率。
+
+\src{joker-v2} 的解法是\textbf{物理洗牌}（\src{src/joker.py:73-80}）：在 Flash 启用时（或调用者显式指定 \texttt{physical\_\allowbreak{}shuffle=True} 且非 out-of-core），初始化阶段用独立的 \texttt{torch.\allowbreak{}Generator(device=.\allowbreak{}.\allowbreak{}.\allowbreak{})} 生成一个随机排列 \fn{permutation}，执行
+\begin{lstlisting}
+self.x = self.x.index_select(0, permutation).contiguous()
+self.y = self.y.index_select(0, permutation).contiguous()
+\end{lstlisting}
+数据在显存里被真实地重排成一个新的连续矩阵。之后第 $k$ 个块就是固定的连续区间 $[k \cdot b,\ (k+1) \cdot b)$，取块只需要 \texttt{data\_\allowbreak{}store.narrow(0, start, size)}——返回的是原张量的\textbf{零拷贝连续视图}。因为一开始的行顺序已经是随机的，所以从连续区间列表里等概率随机抽区间，在统计分布上等价于随机抽同样大小的子集块。连续内存给 Triton 与 cuBLAS 提供了规整的行步长（stride）和完整的缓存线（cache line）读取。
+
+\subsection{精度隔离：为什么 $\Kmat_{BB}$ 用严格 FP32，而 $K_{:,B}\Delta\alpha$ 可以用 BF16？}
+Flash 后端保存了两份训练坐标：
+\begin{itemize}
+  \item \fn{self.x_fp32}（\src{flash.py:94}）：原始输入的连续 FP32 主副本（$(N, d)$ FP32，$N=510{,}000, d=90$ 时占 $183.6\ \text{MB}$）。它\textbf{永远不会被量化}。
+  \item \fn{self.x_dev}（\src{flash.py:96}）：按当前 \fn{storage_dtype}（默认 BF16）零填充到宽度 \fn{d_pad} 的版本（同样 $d=90$ 时尺寸 $(510000, 96)$，BF16 占 $97.92\ \text{MB} \approx 93.46\ \text{MiB}$）。它专门喂给 Triton kernel 的 \fn{tl.dot}。
+\end{itemize}
+
+两者精度要求不同，原因在于它们在优化问题中扮演的角色不同：
+\begin{itemize}
+  \item $\Kmat_{BB}$ 是块 QP 的 Hessian 主体，内层 PCG 要在上面反复迭代十几次甚至几十次，如果 $\Kmat_{BB}$ 本身就有 BF16 量化噪声（约 $10^{-3}$ 量级），被求解的 QP 目标本身就已偏离原问题。所以 \fn{dense_block}（\src{flash.py:293-300}）从 \fn{x_fp32} 出发计算，并且用 \fn{try/finally} 临时把全局 \texttt{torch.backends.cuda.matmul.allow\_\allowbreak{}tf32} 设为 \fn{False} 再恢复——确保 $\Kmat_{BB}$ 连 TF32（10 位尾数）都不用，是\textbf{严格 IEEE FP32} 计算出来的。
+  \item 而状态更新 $K_{:,B}\Delta\alpha_B$ 只是一个增量累加项。外部全局主状态 \fn{self.beta} 始终是 FP32，每次更新也只做 FP32 的 \fn{beta.add_(update)}；Triton kernel 内部内积与核值加权求和也都在 FP32 累加器中进行。BF16 只影响了坐标进入 \fn{tl.dot} 前的末几位尾数（相对舍入约 $2^{-8}$，即 $0.4\%$），经过核函数平滑后映射到输出增量上的误差实测在 $10^{-4}$ 相对 L2 误差量级（见第 \ref{ch:testing} 章精度表），实测纯 BF16 的 MSD Huber 测试误差为 $0.0044975$，与后段切 TF32 的 $0.0045002$ 接近（见表 \ref{tab:prec-schedule}）。
+\end{itemize}
+
+\begin{table}[htbp]
+\centering
+\caption{MSD Huber（$\delta=1.5$，\fn{cg_steps=8}，10,000 步）精度调度消融（来源：\src{reports/msd_huber_delta1_5_*.json}）}
+\label{tab:prec-schedule}
+\small
+\begin{tabularx}{\linewidth}{Y r Y r}
+\toprule
+精度调度 & 总耗时 \fn{total_s}（s） & 测试 \fn{rel_err}（阈值 $<4.506\times 10^{-3}$） & 峰值保留显存（GiB） \\
+\midrule
+纯 \fn{bf16}（默认） & \textbf{38.610091} & \textbf{0.00449754} & 0.877 \\
+\fn{bf16_tf32}（前 85\% BF16，后 15\% TF32） & 41.274149 & 0.00450025 & 1.047 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+后段切 TF32 更慢且更占显存的原因有两个：\fn{x_dev} 换成 FP32 坐标后每次读取的字节数翻倍；TF32 Tensor Core 吞吐低于 BF16。多出的约 $170\ \text{MiB}$ 显存来自 FP32 坐标副本 \fn{x_dev_fp32}。两组配置的测试误差均远低于阈值，因此默认采用纯 \fn{bf16}。
+
+\begin{caveatbox}[精度切换的 85\% 边界与延迟分配]
+\begin{itemize}
+  \item 切换步数由 \texttt{switch\_\allowbreak{}iter = max\_\allowbreak{}iter * 85 // 100}（\src{joker.py:221}）决定。当 \fn{max_iter=10000} 时 \fn{switch_iter=8500}，循环变量 \fn{e} 从 $0$ 开始，在 \fn{e == 8500}（即第 8501 次迭代开始前）触发切换。因此 $e=0..8499$ 共恰好 $8500$ 步是低精度（85\%），剩下 $1500$ 步是高精度（15\%）。
+  \item FP32 坐标缓冲是延迟分配的：\fn{Joker.__init__} 在 \texttt{precision\_\allowbreak{}schedule != "bf16"} 时传 \fn{prepare_fp32=True} 给 \texttt{FlashDotKernelBackend}，构造器第 42--43 行执行 \texttt{self.x\_\allowbreak{}dev\_\allowbreak{}fp32 = self.\_\allowbreak{}pad(self.x\_\allowbreak{}fp32, torch.float32)}。但此时 \fn{self.x_fp32} 还是 \fn{None}（要直到 \fn{init_training(x)} 的第 94 行才被赋值），而 \fn{_pad} 对 \fn{None} 直接返回 \fn{None}！随后 \fn{init_training} 第 97 行检查 \texttt{if self.x\_\allowbreak{}dev\_\allowbreak{}fp32 is not None:} 为假，所以\textbf{初始化阶段其实没有预分配 FP32 坐标缓冲}，它是在训练到第 8500 步真正调用 \fn{switch_precision} 时才调用 \texttt{prepare\_\allowbreak{}precision\_\allowbreak{}switch()} 分配的。这不会影响数值正确性，单测 \texttt{test\_\allowbreak{}precision\_\allowbreak{}switch\_\allowbreak{}reuses\_\allowbreak{}training\_\allowbreak{}data} 也验证了切换后 \texttt{x\_\allowbreak{}dev.data\_\allowbreak{}ptr() == x\_\allowbreak{}dev\_\allowbreak{}fp32.data\_\allowbreak{}ptr()}（零拷贝复用已分配的 FP32 缓冲）。
+  \item 精度切换只改变 \fn{x_dev}、\fn{storage_dtype} 和 \fn{allow_tf32}，因此只影响使用 \fn{x_dev} 的 \fn{block_cross}、\fn{block_update} 和 \fn{kernel_matvec}；\fn{dense_block} 读的始终是 \fn{x_fp32}，完全不受切换影响。另外 \fn{stat} 和 \fn{aux}（范数统计量）是初始化时从 FP32 \fn{x_fp32} 算好的一次性常量，切换时也不会重算——这就是为什么 BF16 模式下 \fn{tl.dot} 内积来自量化坐标，而 \fn{r_stat/c_stat} 来自未量化坐标，两者存在轻微不一致（下一节说明 kernel 如何用 \fn{min/max} 截断消除由此产生的越界值）。
+\end{itemize}
+\end{caveatbox}
+
+\section{Triton 融合算子的结构设计}
+\label{sec:triton-infra}
+
+Flash 后端的核心是一个手写 Triton 核矩阵向量积 kernel（\src{src/kernels/triton_dot.py}）。下面先分析朴素 PyTorch 写法在显存带宽上的损失，再解释 tile 尺寸、累加器分工与 epilogue 数值保护为何如此选择；逐行源码见第 \ref{ch:triton-flash} 章。
+
+\subsection{核 matvec 的三个阶段与显存往返}
+以计算交叉核作用 $y = K(X_{\text{rows}}, X_{\text{cols}})\,v$（$X_{\text{rows}}$ 形状 $(b, d)$，$X_{\text{cols}}$ 形状 $(N, d)$，$v$ 形状 $(N, n_{\text{target}})$）为例。它由三个连在一起的步骤组成：
+\begin{enumerate}
+  \item \textbf{内层内积/距离}：对每个样本对 $(i, j)$ 算内积 $s_{ij} = \xv_i^\top \xv_j$（这步长得像矩阵乘法 $X_{\text{rows}} X_{\text{cols}}^\top$）；
+  \item \textbf{非线性核映射（epilogue）}：对每个元素 $s_{ij}$ 算出核值 $k_{ij} = k(\xv_i, \xv_j)$（比如 $\exp(-\gamma d_{ij}^2)$ 或 $\arccos$）；
+  \item \textbf{外层加权求和}：对每个块内样本 $i$ 算 $y_i = \sum_{j=1}^{N} k_{ij} v_j$（这又是把算出的 $b \times N$ 矩阵乘上 $N \times m$ 的 $V$）。
+\end{enumerate}
+
+朴素 PyTorch 写法（如 \texttt{self(x\_\allowbreak{}i, x\_\allowbreak{}j) @ v\_\allowbreak{}j}）把三步拆成独立 kernel：步骤 1 把 $b \times N$ 内积矩阵写入 HBM，步骤 2 从 HBM 读回做 \fn{exp} 后再次写回 $b \times N$ 核矩阵，步骤 3 再读回做矩阵乘。$b=2048, N=510{,}000$ 时单份 FP32 矩阵为 $3.89\ \text{GiB}$，仅这三趟读写就产生十几 GiB 的 HBM 流量，执行受显存带宽限制，同时占用近 4 GiB 显存。
+
+Triton 融合算子把这三步收进同一个 kernel：在寄存器中生成 $64 \times 64$ 的内积块，立即做非线性 \fn{exp2} 等核映射，立即乘上对应的 $v_j$ 并沿列方向累加。$64 \times 64$ 核值块始终留在片上，写回 HBM 的只有长度 64 的输出向量，$O(bN)$ 的中间矩阵流量被消去，剩下的是坐标读取 $O(Nd)$ 与结果写出。
+
+\subsection{分块参数的选择：\fn{BLOCK_R=64, BLOCK_C=64, BLOCK_D=32} 与零填充}
+Triton 的 \fn{tl.dot(a, b)} 底层调用 Tensor Core 的矩阵乘加（MMA）指令。它有两个硬约束和一个效率经验：
+\begin{itemize}
+  \item \textbf{硬约束 1}：\fn{tl.dot} 的三维分块 $(M, K_{\text{red}}) \times (K_{\text{red}}, N)$ 中，三个维度都必须至少是 $16$（常见 Tensor Core MMA tile 为 $16\times 8$ 或 $16\times 16$ 的整数倍）。因此内积块不能取 $(64, 1)$ 这类细长形状。
+  \item \textbf{硬约束 2（来自数学，不是 GPU）}：非线性核 $k = \phi(s)$ 满足 $\phi(a_1 + a_2) \ne \phi(a_1) + \phi(a_2)$！若让两个 CTA 各算一半特征维 $d$ 的内积、分别过 \fn{exp} 再相加，结果在数学上就不成立。因此\textbf{每个 $64 \times 64$ 核值块的全特征内积必须在同一个 program（CTA）内部完整算完}，然后立刻过非线性核函数。
+  \item \textbf{效率经验}：块太小（如 $16 \times 16$）时每个 CTA 的 \fn{tl.dot} 工作量少，访存与调度开销占比偏高；块太大（如 $128 \times 128$）则寄存器压力上升，单 CTA 串行时间拉长。代码固定选 \texttt{BLOCK\_\allowbreak{}R=64, BLOCK\_\allowbreak{}C=64, BLOCK\_\allowbreak{}D=32}：每次 \fn{tl.dot} 是 $(64 \times 32) \times (32 \times 64)$，三个维度都规整地大于 16，能很好地在 4 个 warp（128 线程）间分配 MMA 任务。
+\end{itemize}
+
+特征维度 $d$ 不是 32 的整数倍怎么办？代码用\textbf{零填充（zero-padding）}：在 host 侧预先把 \fn{x_dev} 分配成宽度 \fn{d_pad} 的全零矩阵，前 \fn{d} 列拷入数据，后面 \fn{d_pad - d} 列恒为 $0$。于是当 $d = 90$ 时：
+\[
+  \fn{d_pad} = 96 = 3 \times 32,\qquad D_{\text{CHUNKS}} = 96 / 32 = 3.
+\]
+补零位置的坐标恒为 $0$，$0 \cdot 0 = 0$ 对内积贡献严格为零，因此 kernel 计算地址 \texttt{ds = d\_\allowbreak{}chunk * BLOCK\_\allowbreak{}D + tl.arange(0, BLOCK\_\allowbreak{}D)} 时，\textbf{不需要对 \fn{ds} 加边界 mask}（只需对样本行索引 \fn{rows}, \fn{cols} 做 \fn{rows < n_rows}、\fn{cols < n_cols} 的 mask 防止越界）。每次行内加载是连续 32 个 FP32/BF16 元素，满足合并访问（coalescing）。
+
+kernel 里有两层循环嵌套（\src{triton_dot.py:49-65}）：
+\begin{lstlisting}[style=tritoncode]
+for c_tile in range(tile_start, tile_end):        # 外层：列块循环（运行时边界）
+    ...
+    dot = tl.zeros((BLOCK_R, BLOCK_C), dtype=tl.float32)
+    for d_chunk in tl.static_range(D_CHUNKS):     # 内层：特征块循环（编译期展开）
+        ...
+        dot = tl.dot(r_chunk, tl.trans(c_chunk), acc=dot, allow_tf32=ALLOW_TF32)
+\end{lstlisting}
+\begin{itemize}
+  \item 内层用 \texttt{tl.static\_\allowbreak{}range(D\_\allowbreak{}CHUNKS)}：因为 \fn{D_CHUNKS} 是 \fn{tl.constexpr} 编译期常量，Triton 编译器在编译时直接把它\textbf{完全展开}成 3 段代码（对应 $d=90$）。展开后消除内层循环跳转，编译器能统一调度 3 次 load 与 \fn{tl.dot} 的指令流水。
+  \item 外层用普通的 \texttt{range(tile\_\allowbreak{}start, tile\_\allowbreak{}end)}：\texttt{tile\_\allowbreak{}start, tile\_\allowbreak{}end} 是从运行时标量参数 \fn{n_c_tiles} 算出来的，是动态值，无法也不应编译期展开（若某个分片含 498 个列块，完全展开会产生 498 份循环体代码，增大二进制体积与编译时间并超出一级指令缓存容量）。动态外层循环让 Triton 的 \fn{num_stages=2} 软件流水能把下一个列块的 \fn{tl.load} 与当前列块的 \fn{tl.dot} 重叠起来。
+  \item 注意 \fn{dot} 在\textbf{外层列循环的每一轮开头清零}，而 \fn{acc} 在函数开头只初始化一次（\src{triton_dot.py:44}）。原因在于 \fn{dot} 累加的是\textbf{当前 64 个列样本}各自的内积：非线性核函数作用于单个样本对，不同列样本的内积相加后再过 \fn{exp} 会混淆不同的 $(i, j)$ 对。算完这一组 64 列的核值 \fn{k} 并乘 \fn{values} 累加进 \fn{acc} 后，下一轮列循环的 \fn{dot} 必须归零重算。两个累加器因此分工明确：\fn{dot} 保存单个 $(i, j)$ 对内积沿特征维的部分和（换一批列即清零），\fn{acc} 保存最终输出沿样本维的加权和（跨整个列区间持续累加）。
+\end{itemize}
+
+\subsection{外层 $Kv$ 为何用 CUDA Core 向量归约而非第二次 \fn{tl.dot}}
+算出了 $64 \times 64$ 的 FP32 核矩阵块 \fn{k} 之后，数学上还需要算 \fn{k @ v_block}（其中 \fn{v_block} 形状 $(64, n_{\text{target}})$）。生产训练里 $n_{\text{target}} = 1$，\fn{v_block} 是 $(64, 1)$ 的列向量。
+
+这里没有再调用 \fn{tl.dot(k, v_block)}，原因有两条：
+\begin{enumerate}
+  \item \fn{tl.dot} 的右操作数列数（N 维）同样要求 $\ge 16$，传入 $(64, 1)$ 会触发编译错误；
+  \item 就算强行把 \fn{v} 补零成 $(64, 16)$ 再调用 \fn{tl.dot}，输出也是 $(64, 16)$ 其中 15 列被浪费，\textbf{93.75\% 的 Tensor Core 算力空转}，且需要把 \fn{k} 转成低精度才能走 BF16 Tensor Core，额外引入舍入误差。
+\end{enumerate}
+
+因此矩阵乘向量部分留在 CUDA Core 上以 FP32 向量运算完成，代码为（\src{triton_dot.py:99-104}）是：
+\begin{lstlisting}[style=tritoncode]
+values = tl.load(v_ptr + cols * n_targets + target, mask=col_mask, other=0.0)  # (64,)
+acc += tl.sum(k * values[None, :], axis=1)                                       # (64,64) * (1,64) -> sum -> (64,)
+\end{lstlisting}
+这里 \fn{values} 是一维形状 $(64,)$，\fn{values[None, :]} 扩展成 $(1, 64)$，与 \fn{k} 的 $(64, 64)$ 做广播逐元素相乘，再沿第 1 轴（列轴）求和得到形状 $(64,)$ 的结果加到 \fn{acc}。这些操作全部是 FP32 乘加（FMA）和片上归约，由 CUDA Core 执行，\fn{k} 不需要离开寄存器，也没有精度降级。
+
+多目标情形（$n_{\text{target}} > 1$）通过 grid 第 3 轴处理：代码把 \fn{target} 放在 grid 的第 3 个轴（\fn{program_id(2)}），每个 CTA 只负责一个目标列 \fn{target}。单目标训练时 grid 第 3 维为 1，没有跨目标冗余；而像单测 \texttt{test\_\allowbreak{}flash\_\allowbreak{}kernel\_\allowbreak{}entries\_\allowbreak{}and\_\allowbreak{}block\_\allowbreak{}directions} 里传 \fn{torch.eye(256)}（256 列）时，可以一次把整块 $b \times N$ 核矩阵块的所有元素都算出来对照参考。对应的代价是：当 \fn{n_target} 较大时，不同 \fn{target} 的 CTA 会\textbf{重复计算相同的内积 \fn{dot} 与核值 \fn{k}}，仅乘的 \fn{values} 列不同。因此该 kernel 的优化目标是列数很少的核 matvec（尤其 $n_{\text{target}}=1$）；共享同一 $\Kmat$ 的大规模多右端 GEMM 更适合使用稠密 GEMM。
+
+\subsection{核函数 Epilogue 的常数与数值保护}
+Epilogue 指矩阵乘累加完成后、写回显存前执行的逐元素变换。\src{triton_dot.py:66-89} 对四种支持的核类型（由编译期常量 \fn{KERNEL_TYPE} 选择，非对应分支在编译时直接删除，不产生任何运行时跳转）做如下计算：
+
+\begin{table}[htbp]
+\centering
+\caption{Triton kernel 四种核类型的 epilogue 公式与数值保护}
+\label{tab:epilogue}
+\small
+\begin{tabularx}{\linewidth}{L{2.4cm}L{3.6cm}Y}
+\toprule
+核（\fn{KERNEL_TYPE}） & host 预计算的 \fn{stat} / \fn{aux} & kernel 内表达式与保护逻辑 \\
+\midrule
+RBF（0）\newline $e^{-\gamma \norm{x-y}^2}$ & \fn{stat} $= -\gamma \log_2(e) \norm{x}^2$；\newline \fn{aux} 为 dummy & \texttt{exponent = dot*(2*gamma*log2e) + r\_\allowbreak{}stat + c\_\allowbreak{}stat}。代入 \fn{stat} 化简恰为 $\log_2(e)\cdot(-\gamma \norm{x-y}^2)$。再算 \texttt{k = exp2(minimum(exponent, 0.\allowbreak{}0))} \\
+Matérn-1/2（1）\newline $e^{-\gamma \norm{x-y}_2}$ & \fn{stat} $= \norm{x}^2$；\newline \fn{aux} 为 dummy & \texttt{dist2 = max(r\_\allowbreak{}stat + c\_\allowbreak{}stat - 2*dot, 0.0)}，\texttt{k = exp2(-gamma*log2e*sqrt(dist2))} \\
+Student-t（2）\newline $1/(1+\gamma \norm{x-y}_2^2)$ & \fn{stat} $= \norm{x}^2$；\newline \fn{aux} 为 dummy & 同上先算非负 \fn{dist2}，再 \texttt{k = 1.\allowbreak{}0 / (1.\allowbreak{}0 + gamma*dist2)} \\
+ArcCos 0/1（3）\newline 角度 $\theta = \arccos(\hat{x}^\top \hat{y})$ & \fn{stat} $= \norm{x}$（范数本身！）；\newline \fn{aux} $= 1/\norm{x}$（零范数处为 0） & \texttt{cos\_\allowbreak{}theta = dot * r\_\allowbreak{}aux * c\_\allowbreak{}aux} 后 clamp 到 $[-1, 1]$，调 \fn{libdevice.acos}。\texttt{valid = (r\_\allowbreak{}stat>0) \& (c\_\allowbreak{}stat>0)}；order 0 算 $1-\theta/\pi$，order 1 算 $\norm{x}\norm{y}(\sin\theta + (\pi-\theta)\cos\theta)/\pi$（其中 $\sin\theta$ 由 \texttt{sqrt(max(1-cos², 0))} 算）；最后 \texttt{where(valid, k, 0.0)} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+表 \ref{tab:epilogue} 中的公式包含五项与 GPU 硬件和混合精度直接相关的处理：
+\begin{enumerate}
+  \item \textbf{为何使用 $\exp_2$ 而非 $\exp$：} GPU 的 SFU 硬件指数指令原生支持的是以 2 为底的 $2^x$（对应 PTX 的 \fn{ex2.approx}），直接调用 \fn{exp} 往往也要先乘 $\log_2(e)$ 再转成 $2^x$。代码直接在代数里提前乘好 $\log_2 e \approx 1.44269504$，用 \fn{tl.math.exp2} 一步完成，省去 kernel 内的一次乘法转换。
+  \item \textbf{为什么用 \texttt{minimum(exponent, 0.0)} 和 \fn{maximum(..., 0.0)}？} 由于 \fn{dot} 来自 BF16（或 TF32）量化坐标，而 \fn{stat} 是用原始 FP32 坐标算的范数平方。数学上 $s = \norm{x}^2 + \norm{y}^2 - 2 x^\top y \ge 0$，但当两个样本几乎相同或内积有舍入误差时，混合精度算出的 $s$ 可能变成一个极小的负数（如 $-10^{-5}$）。若不截断：对 Matern 来说 $\sqrt{-10^{-5}} = \text{NaN}$；对 RBF 来说 $\exp(+\gamma \cdot 10^{-5})$ 可能略大于 $1$，破坏 RBF 核值 $\le 1$ 的数学上界；对距离公式而言，$-d^2$ 的正指数还可能溢出成 \fn{inf}。\fn{max(dist2, 0)} 与 \fn{min(exponent, 0)} 只增加两条低成本指令，却保证了核值有限且落在 $(0,1]$ 区间。
+  \item \textbf{ArcCos 的 \fn{r_stat} 存范数而非范数平方的原因：} 因为 ArcCos 的内积项要除以 $\norm{x}\norm{y}$ 得到余弦，所以 \fn{_stats}（\src{flash.py:72-74}）专门对 \fn{KERNEL_TYPE == 3} 返回 \texttt{norm = norm2.sqrt()} 和 \texttt{inv = where(norm>0, 1/norm, 0)}。如果样本是零向量，\fn{norm=0}，\fn{inv} 被保护为 $0$，同时 \fn{valid} 为 \fn{False}，最后整行/整列输出被强制设为 $0$——与 PyTorch 参考实现 \fn{KeArcCos.__call__} 的行为完全一致。
+  \item \textbf{\fn{SELF_GRAM} 的全局对角线保护}（\src{triton_dot.py:90-98}）：核矩阵主对角线上理论值是已知的常数（RBF/Matern/Student 对角恒为 $1$；ArcCos-0 非零范数处为 $1$；ArcCos-1 对角为 $\norm{x}^2$）。用 BF16 内积算 $k(x_i, x_i)$ 得到的可能不是精确 $1$。当 \fn{SELF_GRAM=True} 时，kernel 计算 \texttt{diagonal = (rows + r\_\allowbreak{}index\_\allowbreak{}offset) == (cols + c\_\allowbreak{}index\_\allowbreak{}offset)}，把对角位置强制覆写成精确对角值。索引偏移量的作用在于把局部行号还原为全局样本编号：在 \texttt{block\_\allowbreak{}cross(start, end, values)} 里，\fn{r} 是切片的第 \fn{start:end} 行而 \fn{c} 是全量第 \fn{0:N} 列，host 传 \texttt{r\_\allowbreak{}index\_\allowbreak{}offset=start, c\_\allowbreak{}index\_\allowbreak{}offset=0}，比较的就是\textbf{全局样本编号}是否相等！这样在 $K_{B, :}$ 中与列区间 $[start, end)$ 相交的那部分对角元素也全部被精确修正，而不是把左上角 $(0,0)$ 错当成对角线。
+  \item \textbf{dummy 指针为什么不会读越界？} 对 \texttt{KERNEL\_\allowbreak{}TYPE in (0,1,2)}，\fn{r_aux_ptr} 传的是只有 1 个元素的 \fn{_dummy} 张量。但第 46 行 \texttt{if KERNEL\_\allowbreak{}TYPE == 3:} 是 \fn{tl.constexpr} 编译期判断，非 ArcCos 编译出的二进制里\textbf{根本不存在加载 \fn{r_aux_ptr} 的指令}，因此传入 1 元素 dummy 张量不会产生越界访存。
+\end{enumerate}
+
+\section{Split-N：交叉矩阵列维的并行切分}
+\label{sec:split-n}
+
+核矩阵融合解决了单 CTA 内部的显存往返，但一个 kernel 能否跑满整张 GPU，还取决于它能产生多少个可独立调度的 CTA。当块宽 $b=2048$ 固定、交叉矩阵有 $N=510{,}000$ 列时，只按输出行切分只能得到 32 个 CTA，面对 128 个 SM 会出现大面积空闲。Split-N 把交叉矩阵的列维再切成若干段，把空闲的 SM 用起来。
+
+\subsection{两个求和维：特征维 $d$ 与样本列维 $N$}
+这个 kernel 里同时存在两个求和维，切分规则截然不同：
+\begin{itemize}
+  \item \textbf{内层点积的特征维 $d$}（本例 $d=90$，补齐后 $96$）：是算内积 $\xv_i^\top \xv_j$ 时的求和维。它不能被切到不同 CTA 之间再求和——因为后面紧跟非线性函数 $k(s)$，必须每个 CTA 内部把 $d$ 维完整算完。
+  \item \textbf{外层交叉矩阵的列维 $N$}（样本数维，本例 $N=510{,}000$）：交叉核矩阵 $K_{\text{cross}}$ 形状是 $(b, N)$，第 $i$ 行第 $j$ 列是 $k(\xv_{B_i}, \xv_{j})$。最终输出 $y = K_{\text{cross}} v$ 的第 $i$ 个元素是 $\sum_{j=1}^{N} K_{\text{cross}}[i, j] \, v[j]$——这里对样本维 $N$ 求和！
+\end{itemize}
+
+代码里的 \fn{SPLIT_N} 切的是 \fn{c_tile}，也就是把 $N$ 个样本所在的\textbf{列维}切成 \fn{split} 段（\src{triton_dot.py:40-43}），分给 grid 第 2 轴的不同 \fn{pid_s}（$s = 0, \dots, S-1$）。
+
+把它和标准 GEMM 里的 \textbf{Split-K} 对比，关系就清楚了：
+\begin{itemize}
+  \item 标准 GEMM 写为 $C(M, N_{\text{out}}) = A(M, K_{\text{red}}) B(K_{\text{red}}, N_{\text{out}})$，常规 Split-K 把内积求和维 $K_{\text{red}}$ 切成 $S$ 段，第 $s$ 个 CTA 算部分和 $C_s$，最后把 $S$ 份部分和相加得到 $C$。
+  \item 如果把我们的\textbf{外层矩阵乘向量} $y(b \times 1) = K_{\text{cross}}(b \times N) \cdot v(N \times 1)$ 看成一个 GEMV，那么它的求和维（K 维）恰恰就是 $N$！所以 \textbf{Split-N 在代数上等价于对这个外层 matvec 做 Split-K}，只是项目作者按“被切的是样本数 $N$ / 列维”把它命名为 Split-N，以免和特征维混淆。
+  \item 它与普通 Split-K 的一个关键不同在于\textbf{切完之后每段内部多了非线性变换，但段与段之间仍然只需线性相加}：第 $s$ 个分片对自己负责的那批列 $j \in S_s$ 独立算出 $k_{ij}$（每个 $k_{ij}$ 都是完整内积过非线性得到的精确核值）并乘以 $v_j$ 累加，得到部分和 $y^{(s)}_i = \sum_{j \in S_s} k_{ij} v_j$。因为加法满足结合律（忽略浮点舍入顺序），$\sum_{s=0}^{S-1} y^{(s)}_i = \sum_{j=1}^{N} k_{ij} v_j$ 严格成立。不需要对非线性函数做逆变换，也没有跨分片通信直到最后的加法。
+\end{itemize}
+
+\subsection{\fn{split=1} 时的并行度瓶颈}
+假设 $b = 2048$，\fn{BLOCK_R = 64}，那么输出只有 $b$ 行，对应行块（row tile）数量是
+\[
+  \text{row\_tiles} = \left\lceil \frac{2048}{64} \right\rceil = 32.
+\]
+如果 \fn{split=1}，grid 就是 \texttt{(cdiv(n\_\allowbreak{}rows, 64), 1, 1)} $= (32, 1, 1)$，全卡一共只有 \textbf{32 个 CTA}。每个 CTA 用 \fn{num_warps=4}，也就是 4 个 warp（128 个线程）。
+
+把这张 grid 放到有 \textbf{128 个 SM} 的 RTX 4090 上，会出现三重闲置：
+\begin{itemize}
+  \item 硬件调度器给每个 SM 最多派 1 个 CTA 时，也只占用了 \textbf{32 个 SM}——剩下 \textbf{96 个 SM（75\% 的计算资源）从头到尾完全空闲}！
+  \item 虽然一个 SM 能同时驻留多个 CTA，但 CTA 是\textbf{不可拆分}的最小硬件调度单位，32 个 CTA 最多只能分布到 32 个 SM 上，无法覆盖 128 个 SM。
+  \item 再看每个 CTA 的工作量：列块总数 \texttt{n\_\allowbreak{}c\_\allowbreak{}tiles = cdiv(510000, 64) = 7969}。这 32 个 CTA 每个都要\textbf{串行循环 7969 个列块}，每块要做 3 次 \fn{tl.dot}、4096 次 \fn{exp2} 与 4096 次乘加，形成一条很长的串行链。单个 CTA 只有 4 个 warp，缺少其他驻留 warp 切换以掩盖访存延迟，Tensor Core 在等待数据时空闲。
+\end{itemize}
+
+这种瓶颈既不是显存带宽跑满了（真正干活的只有 32 个 SM 里的访存单元），也不是峰值算力跑满了（75\% 的 SM 根本没活干），而是典型的\textbf{并行度不足 / 占用率饥饿（occupancy-starved / latency-bound）}。
+
+\subsection{\fn{auto_split} 怎么决定切多少份？}
+分片数由 \src{flash.py:123-130} 的 7 行代码计算：
+\begin{lstlisting}
+row_tiles = triton.cdiv(n_rows, 64)
+col_tiles = triton.cdiv(n_cols, 64)
+sms = torch.cuda.get_device_properties(device).multi_processor_count
+ratio = max(1, (4 * sms) // max(row_tiles, 1))
+split = min(32, 1 << (ratio.bit_length() - 1))
+return max(1, min(split, col_tiles))
+\end{lstlisting}
+
+逐行看它的设计意图：
+\begin{enumerate}
+  \item \texttt{row\_\allowbreak{}tiles = cdiv(n\_\allowbreak{}rows, 64)}：输出方向天然有多少个 CTA（cross 方向 \fn{n_rows}$=b=2048$ 得 32；\fn{block_update} 方向 \fn{n_rows}$=N=510000$ 得 7969）。
+  \item \fn{sms}：从 CUDA 设备属性读取真实物理 SM 数量（RTX 4090 为 $128$），不写死硬件常数。
+  \item \texttt{ratio = max(1, (4 * sms) // row\_\allowbreak{}tiles)}：计算“为了让全卡 CTA 总数达到约 \textbf{$4 \times \text{SM 数}$}（$4 \times 128 = 512$ 个），每个行 tile 需要再切几份”。为什么目标是 $4 \times \text{sms}$ 而不是 $1 \times \text{sms}$？每 SM 只分到 1 个 CTA（4 个 warp）不足以填满调度槽位并隐藏访存延迟；每 SM 约 4 个 CTA（约 16 个 warp）能同时提供驻留与排队任务，并把单 CTA 的列块串行长度缩短为原来的 $1/16$。
+  \item \texttt{1 << (ratio.bit\_\allowbreak{}length() - 1)}：把 \fn{ratio} \textbf{向下取整为 2 的幂}！例如：
+    \begin{itemize}
+      \item \fn{ratio=16}：二进制 \fn{10000}，\fn{bit_length()=5}，$1 \ll 4 = 16$；
+      \item \fn{ratio=13}：二进制 \fn{1101}，\fn{bit_length()=4}，$1 \ll 3 = 8$（向下取到 8 而不是向上到 16）；
+      \item \fn{ratio=1}：二进制 \fn{1}，\fn{bit_length()=1}，$1 \ll 0 = 1$。
+    \end{itemize}
+    取 2 的幂便于列块均匀平分、余数分布简单，也避免非 2 幂切分造成部分 CTA 明显提前结束的负载拖尾。
+  \item \fn{min(32, ...)}：硬性上限设为 $32$，防止极端小 \fn{n_rows}（比如预测时只有 8 行查询）把 \fn{split} 撑到几百上千份，避免每个 CTA 只分到一两个列块，使固定启动和写回开销超过有效计算。
+  \item \texttt{max(1, min(split, col\_\allowbreak{}tiles))}：当列块本身很少（比如 \fn{col_tiles=4}）时，切出的份数不能超过总列块数，否则后面的分片 \texttt{tile\_\allowbreak{}start >= tile\_\allowbreak{}end} 整个循环一次都不执行，属于无效的 CTA 调度。
+
+  \begin{shapebox}[微基准配置下的 Split-N 数字全账（$N=510{,}000, b=2048, d=90$）]
+  \begin{itemize}
+    \item \fn{row_tiles = 32}，\fn{col_tiles = 7969}，\fn{sms = 128}；
+    \item \texttt{ratio = max(1, (4*128)//32) = 512//32 = 16}；\texttt{ratio.bit\_\allowbreak{}length() = 5}，故 \texttt{split = min(32, 16) = 16}；
+    \item 最终 \textbf{grid $= (32, 16, 1)$，总 CTA 数 $= 32 \times 16 \times 1 = 512$ 个}（正好是 128 个 SM 的 4 倍）；
+    \item 列块均分（\src{triton_dot.py:40-43}）：\texttt{base\_\allowbreak{}tiles = 7969 // 16 = 498}，\fn{remainder} 对 16 取模余 1（$7969 \bmod 16 = 1$）。用公式
+      \[
+        \text{start}_s = s \cdot \text{base} + \min(s, \text{rem}),\qquad
+        \text{end}_s = \text{start}_s + \text{base} + \mathbf{1}[s < \text{rem}]
+      \]
+      可得：第 \fn{pid_s = 0} 号分片分到 $0..498$ 共 \textbf{499} 个列块；第 $1 \le \fn{pid_s} \le 15$ 的 15 个分片各分到 \textbf{498} 个列块。任意两个分片的工作量最多只差 \textbf{1 个列块}（负载高度均衡，最长分片仅比平均值多约 $0.2\%$）。代入 \fn{tile_start} 公式可得 $\text{start}_{s+1} = \text{end}_s$，所有区间互不重叠且无间隙，恰好拼成完整的 $[0, 7969)$。
+    \item 每个分片负责的连续样本区间约为 $510{,}000 / 16 \approx 31{,}875$ 个样本，对应的 BF16 坐标块大小约为 $31{,}875 \times 96 \times 2 \approx 6.12\ \text{MB}$。而 \fn{partial} 缓冲形状为 $(16, 2048, 1)$ 的 FP32，仅占 $16 \times 2048 \times 4 = 131{,}072$ 字节（\textbf{128 KiB}）；归约输出 \fn{out} 占 $8\ \text{KiB}$。
+    \item 计算总工作量（所有 CTA 加起来并没有因为切分而减少核值总量）：$64 \times 64$ 列块的总实例数为 $32 \times 7969 = 255{,}008$ 个，内层 \fn{tl.dot} 总调用次数为 $255{,}008 \times 3 = 765{,}024$ 次；覆盖的核值元素（含末尾 tile 被 mask 掉的 padding）为 $255{,}008 \times 4096 = 1{,}044{,}512{,}768$ 个，相比真实 $2048 \times 510{,}000 = 1{,}044{,}480{,}000$ 个元素，填充浪费只有 $32{,}768$ 个，即 \textbf{0.00314\%}。最后一个列块包含 $510{,}000 - 64 \times 7968 = 510{,}000 - 509{,}952 = 48$ 个有效列。
+  \end{itemize}
+  \end{shapebox}
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[font=\footnotesize, >=Stealth]
+\node[anchor=west, font=\small\bfseries] at (0, 3.6) {(a) \fn{split=1}：grid $(32, 1, 1)$，全卡只有 32 个 CTA};
+\foreach \i in {0,...,15} {
+  \pgfmathsetmacro{\px}{\i*0.62}
+  \ifnum\i<4
+    \draw[fill=blue!40, draw=blue!60] (\px, 2.55) rectangle ++(0.56, 0.5);
+    \draw[fill=blue!40, draw=blue!60] (\px, 1.85) rectangle ++(0.56, 0.5);
+  \else
+    \draw[fill=gray!10, draw=gray!50] (\px, 2.55) rectangle ++(0.56, 0.5);
+    \draw[fill=gray!10, draw=gray!50] (\px, 1.85) rectangle ++(0.56, 0.5);
+  \fi
+}
+\node[anchor=west] at (10.3, 2.8) {示意前 16 个 SM（蓝=分到 CTA，灰=闲置）};
+\node[anchor=west] at (10.3, 2.1) {每个 CTA 4 warps，各扫 7969 个列块};
+\node[anchor=west] at (0, 1.35) {结果：最多只占 32/128 个 SM，\textbf{96 个 SM（75\%）完全闲置}，属于并行度不足的 latency-bound};
+
+\node[anchor=west, font=\small\bfseries] at (0, 0.55) {(b) \fn{split=16}（auto）：grid $(32, 16, 1)$，共 512 个 CTA，把列维均分 16 段};
+\foreach \s in {0,...,7} {
+  \pgfmathsetmacro{\px}{\s*1.85}
+  \draw[fill=blue!25, draw=blue!60] (\px, -0.45) rectangle ++(1.7, 0.65);
+  \node at (\px+0.85, -0.125) {$s=\s$};
+}
+\node[anchor=west] at (14.85, -0.125) {$\dots$};
+\foreach \rr in {0,...,31} {
+  \pgfmathsetmacro{\px}{0.03 + \rr*0.32}
+  \draw[fill=green!30, draw=green!50!black] (\px, -1.35) rectangle ++(0.28, 0.42);
+}
+\node[anchor=west] at (10.5, -1.14) {$\times 32$：同一列段的 32 个行块 CTA};
+\node[anchor=west] at (0, -2.0) {第 0 分片分到 499 个列块，其余 15 个分片各 498 个；每段连续样本约 31,875 个（约 6.12 MB BF16）};
+\node[anchor=west] at (0, -2.5) {效果：512 个 CTA 让全部 128 个 SM 都忙起来（平均每 SM 约 4 个 CTA），列扫描串行长度降为 $1/16$};
+\end{tikzpicture}%
+}
+\caption{Split-N 对 128 个 SM 并行占用与列维均分的示意}
+\label{fig:split-n-sm}
+\end{figure}
+
+\subsection{部分结果怎么合并？为什么不用 \fn{atomic_add}？}
+切成了 16 份后，16 个分片各自算出了一段 $(2048, 1)$ 的部分和。有两种常见合并方式：
+\begin{itemize}
+  \item 方式 A（常见 atomic Split-K）：大家往同一块输出缓冲上用 \fn{tl.atomic_add} 原子累加。
+  \item 方式 B（\src{joker-v2} 采用的方式）：每个分片 \fn{pid_s} 把结果写到独立工作区 \fn{partial[pid_s]} 的位置（kernel 里写地址 \texttt{(pid\_\allowbreak{}s * out\_\allowbreak{}rows + rows) * n\_\allowbreak{}targets + target}，\src{triton_dot.py:105-106}），互不冲突；kernel 结束后由 host 调用一次 \texttt{torch.sum(partial[:, :n\_\allowbreak{}rows], dim=0, out=out[:n\_\allowbreak{}rows])} 统一沿第 0 维求和（\src{flash.py:185-188}）。
+\end{itemize}
+
+选择方式 B 基于四点理由与代价：
+\begin{itemize}
+  \item \textbf{确定性（determinism）}：\fn{atomic_add} 在 FP32 下的累加顺序取决于 512 个 CTA 谁先谁后的硬件调度时序，每次运行结果末位可能相差 $10^{-7}$。而写入独立 \fn{partial} 后由固定的归约 kernel 按固定顺序求和，只要 shape 和配置不变，多次调用结果\textbf{逐位可复现}，便于复现和定位精度差异。
+  \item \textbf{无原子争用}：16 个写同一地址的原子操作在 L2 里要排队串行化；各自写入独立的 128 KiB 工作区，不存在原子争用。
+  \item \textbf{代价极小}：\fn{partial} 只有 128 KiB，归约 kernel 只需读取 128 KiB、写出 8 KiB，数据量极小。真正的代价是\textbf{多启动一次归约 kernel}（host 侧多一次 Python + CUDA launch 开销）。
+  \item 当 \fn{split == 1} 时，\fn{_launch} 直接返回 \texttt{partial[0, :n\_\allowbreak{}rows]} 的视图（第 185--186 行），同时省去这次归约 kernel 启动。
+\end{itemize}
+
+\subsection{从占用率与固定开销解释 \fn{split} 的收益饱和}
+结合实测编译属性可以算出占用率上界（占用率概念见附录 \ref{sec:gpu-occupancy}）。RTX 4090 每个 SM 有 $65{,}536$ 个 32 位寄存器、最大驻留 $64$ 个 warp。微基准实测 RBF BF16 kernel 的 \fn{n_regs = 88}（每线程用 88 个寄存器）、\fn{n_spills = 0}（没有寄存器溢出到显存）、\fn{num_warps = 4}（每 CTA 128 线程）。
+
+一个 CTA 占用的寄存器数约为
+\[
+  88 \times 128 = 11{,}264\ \text{个寄存器（实际分配按硬件粒度向上对齐）}.
+\]
+单看寄存器维度，每个 SM 理论上能同时驻留 $\lfloor 65536 / 11264 \rfloor = 5$ 个 CTA（即 $5 \times 4 = 20$ 个 warp；实际还受 shared memory 用量和编译器分块粒度限制，这里仅为寄存器上界估算）。对于 \fn{split=16} 产生的 512 个 CTA，全卡平均每 SM 分到 $512 / 128 = 4$ 个 CTA，换算成驻留 warp 约为 $4 \times 4 = 16$ 个 warp/SM，约占总上限 64 warps/SM 的 \textbf{25\%} 占用率。25\% 的占用率配合较高的单 CTA 计算密度（每个列块包含 3 次 Tensor Core MMA 与 4096 次超越函数计算），已足以掩盖全局加载延迟；而且相比于 \fn{split=1} 时平均每 SM 只有 $0.25$ 个 CTA（连 1 个都凑不齐），可用并行 warp 数直接翻了约 16 倍。
+
+表 \ref{tab:split-ablation} 给出了真实的同配置消融数据（均来自 \src{reports/} 下对应 JSON）：
+
+\begin{table}[htbp]
+\centering
+\caption{不同 \fn{split} 与 \fn{num_warps} 对 RBF cross（$N=510000, b=2048$）的影响}
+\label{tab:split-ablation}
+\small
+\begin{tabularx}{\linewidth}{c c Y Y r Y}
+\toprule
+\fn{split} & \fn{num_warps} & Grid 形状 & CTA 数（每 SM 均摊） & 中位延迟（ms） & 来源 JSON（\src{reports/}） \\
+\midrule
+4 & 4 & $(32, 4, 1)$ & 128（1） & 5.792256 & \texttt{kernel\_\allowbreak{}rbf\_\allowbreak{}bf16\_\allowbreak{}s4.json} \\
+16 & 4 & $(32, 16, 1)$ & 512（4） & 1.659904 & \texttt{kernel\_\allowbreak{}rbf\_\allowbreak{}bf16\_\allowbreak{}s16.json} \\
+16（\fn{auto} 正式记录） & 4 & $(32, 16, 1)$ & 512（4） & 1.892864 & \texttt{kernel\_\allowbreak{}rbf\_\allowbreak{}bf16\_\allowbreak{}auto.json} \\
+32 & 4 & $(32, 32, 1)$ & 1024（8） & 1.656832 & \texttt{kernel\_\allowbreak{}rbf\_\allowbreak{}bf16\_\allowbreak{}s32.json} \\
+16 & 8 & $(32, 16, 1)$ & 512（4） & 3.623936 & \texttt{kernel\_\allowbreak{}rbf\_\allowbreak{}bf16\_\allowbreak{}s16\_\allowbreak{}w8.json} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+表 \ref{tab:split-ablation} 呈现三条规律（不同时间段的微基准中位延迟受 GPU 时钟与机器负载影响略有波动，如 \fn{s16} 记录 1.660 ms、\fn{auto} 记录 1.893 ms，而两者 min 均在 $1.54\sim1.65$ ms 区间）：
+\begin{enumerate}
+  \item \textbf{\fn{split} 从 4 到 16 带来主要加速}（$5.79 \to 1.66$ ms）：CTA 数从 128（每 SM 恰好 1 个）增至 512（每 SM 4 个），驻留并行度与延迟掩盖能力同步提升。
+  \item \textbf{\fn{split} 从 16 到 32 基本打平}（$1.660$ vs $1.657$ ms）：因为总核值计算量一点没变，只是把同样多的活分给更多 CTA。当 \fn{split} 继续变大时，每个 CTA 分到的列块变少，固定开销（启动调度、加载 \fn{r_stat}、循环收尾、写出 \fn{partial}）摊到每个有效计算上的比例上升，同时 \fn{partial} 缓冲和最后 \fn{torch.sum} 要读的数据量线性翻倍（从 128 KiB 涨到 256 KiB）。继续增大到数百份时，这部分开销会超过并行收益。
+  \item \textbf{\fn{num_warps=8} 反而慢一倍多}（$1.66 \to 3.62$ ms，\fn{n_regs} 从 88 变 92）：一个 $64 \times 64$ 的 tile 总共只有 $4096$ 个元素，交给 8 个 warp（256 线程）后，每个线程分到的 MMA 和归约计算量减半，而跨 warp 同步、Tensor Core fragment 数据排布转换和内存访问调度的相对开销增大；同时 8 warps 的 CTA 消耗更多寄存器块，降低单 SM 可驻留 CTA 数。因此默认参数选为 \fn{kernel_warps=4}、\fn{kernel_stages=2}。
+\end{enumerate}
+
+\subsection{换到 \fn{block_update} 方向后，为什么 \fn{auto_split} 自动等于 1？}
+同一套 Split-N 代码同时服务 cross 与 update，\textbf{无需维护两个 kernel}——只需交换 \fn{r} 与 \fn{c} 的角色（\src{flash.py:218-243}）：
+\begin{itemize}
+  \item \texttt{block\_\allowbreak{}cross(start, end, values)} 算 $K_{B, :} V$：\texttt{r = self.x\_\allowbreak{}dev[start:end]}（行数 $b=2048$），\fn{c = self.x_dev}（列数 $N=510{,}000$）。输出行少，所以要切列维 $N$。
+  \item \texttt{block\_\allowbreak{}update(start, end, delta)} 算 $K_{:, B} \Delta\alpha_B$：\fn{r = self.x_dev}（行数 $N=510{,}000$），\texttt{c = self.x\_\allowbreak{}dev[start:end]}（列数 $b=2048$）。输出行有 $510{,}000$ 个，而列只有 $2048$ 个！
+\end{itemize}
+在 \fn{block_update} 里调用 \texttt{auto\_\allowbreak{}split(n\_\allowbreak{}rows=510000, n\_\allowbreak{}cols=2048)}：\fn{row_tiles = 7969}，\texttt{ratio = max(1, 512 // 7969) = 1}，所以 \fn{split = 1}，grid 直接是 \textbf{$(7969, 1, 1)$}——天然就有 7969 个 CTA，每个 CTA 只需在循环里扫过 $32$ 个列块（$cdiv(2048,64)=32$），在寄存器里累加好 64 个输出行后直接写回 \fn{partial[0]}，host 端直接返回视图，连 \fn{torch.sum} 都不用启动。
+
+而在真实 MSD（$N = 463{,}715$）下，\texttt{row\_\allowbreak{}tiles = cdiv(463715, 64) = 7246}（最后一个行块有 $463{,}715 - 64 \times 7245 = 35$ 个有效行），\fn{split} 同样为 1。这就是为什么正式训练的 \fn{state_partial} 在初始化时被预分配成形状 $(1, N, n_{\text{target}})$（\src{flash.py:104-106}）。
+
+\subsection{Hoist \fn{r} 反例：循环不变量外提为何变慢}
+减少访存指令数并不总带来更低延迟，\src{joker-v2} 的 Hoist 对照实验记录了这一现象（见 \src{reports/FINAL_REPORT.md:113-118} 及 \fn{hoist_on.log}、\fn{hoist_off.log}）。
+
+在默认实现中，每个 CTA 在 498 个列块的循环里反复加载固定的 64 行坐标 \fn{r}。把 \fn{r} 提升到循环外一次加载（hoist），存为 $(64, 128)$ 张量并在循环内只做一次较大的 \fn{tl.dot}，看似省去了重复的加载指令，实测结果却相反：
+\begin{itemize}
+  \item \textbf{非 hoist（现版分 chunk）}：kernel 中位时长约 \textbf{1.653 ms}，\fn{n_regs = 88}，\fn{n_spills = 0}；
+  \item \textbf{hoist 版}：kernel 中位时长约 \textbf{2.185 ms}（慢约 32\%），\fn{n_regs} 从 88 涨到 \textbf{128}，\fn{n_spills = 0}。
+\end{itemize}
+
+性能下降的直接原因是寄存器压力：128 个寄存器/线程意味着一个 CTA 需要 $128 \times 128 = 16{,}384$ 个寄存器（比 88 regs 的 11,264 多了 45\%），每 SM 能同时驻留的 CTA 数被压缩；同时一个 $(64, 128)$ 的 \fn{r_all} 长期活在循环体外，占着寄存器不走，编译器在循环内部调度 \fn{c_chunk} 的 load、流水预取（\fn{num_stages=2}）和 \fn{dot} 的 MMA 时腾挪空间变小，不如在循环体内分块加载小 $(64, 32)$ tile，给编译器留出流水调度空间。可见 GPU kernel 优化需要同时核算访存指令数、寄存器压力与软件流水，而不能只看 load 条数。仓库最终保留非 hoist 的分 chunk 版本。
+
+\subsection{Split-N 之后，真正的瓶颈在哪里？}
+排除并行度不足后，再用算术强度（每读 1 字节对应的浮点运算次数，见附录 \ref{sec:gpu-roofline}）分析剩余耗时构成。以下分析基于代码结构与延迟消融；仓库未采集 Nsight Compute 的 DRAM 或 Tensor Core 利用率计数器，因此这里只列出可直接核算的量与间接证据：
+
+\begin{itemize}
+  \item \textbf{不在 PCIe 传输上}：\fn{x_dev}、\fn{stat}、\fn{values}、\fn{partial} 全都已经常驻 GPU 显存，一次 \fn{block_cross} 或 \fn{block_update} 没有任何 CPU $\leftrightarrow$ GPU 拷贝。
+  \item \textbf{Tensor Core 之外的非线性计算占主导}：内层矩阵乘计算量按真实 $d=90$ 算约 $2 \times 2048 \times 510000 \times 90 \approx 188.0$ GFLOP（按 \fn{d_pad=96} 算约 $200.5$ GFLOP）由 BF16 Tensor Core 完成，在 RTX 4090 的 BF16 Tensor Core 峰值（数百 TFLOP/s）下纯理论计算时间只需不到 $0.5\ \text{ms}$。但每个 CTA 在拿到 \fn{dot} 后还要在 CUDA Core / SFU 上做约 \textbf{10.44 亿次}非线性求值（\fn{exp2}、\fn{sqrt}、\fn{acos} 等）和 10.44 亿次 \fn{k*v} FP32 乘加与 \fn{tl.sum} 归约。
+  \item \textbf{旁证 1：核函数本身越复杂越慢}。同样在 \fn{split=16}、BF16 下，ArcCos-0 延迟 $1.934\ \text{ms}$，ArcCos-1 延迟 $2.898\ \text{ms}$（多出 \fn{sqrt} 和额外标量乘法，\fn{n_regs} 89），Matern-1/2 为 $2.145\ \text{ms}$（比 RBF 多一次 \fn{sqrt}）。这与 SFU 和算术开销占据可观比重的判断一致。
+  \item \textbf{旁证 2：坐标精度与吞吐}。Matérn-1/2 在 BF16 下为 $2.145\ \text{ms}$、\fn{n_regs=87}，换到 FP32 存储 + TF32 后变成 $3.537\ \text{ms}$、\fn{n_regs=119}、峰值显存从 $288.7\ \text{MB}$ 涨到 $386.7\ \text{MB}$——因为 \fn{x_dev} 体积翻倍（BF16 约 98 MB $\to$ FP32 约 196 MB），每个分片要从显存/L2 读的坐标字节数翻倍，TF32 Tensor Core 吞吐又比 BF16 低。
+  \item \textbf{L2 缓存复用的重要性}：对 cross 方向，每个 \fn{pid_s} 列切片（约 6.12 MB BF16）要被同一分片里的 32 个行块（\fn{pid_r}$=0..31$）各读一遍。如果完全没有缓存，光 \fn{c_chunk} 的名义加载量就是 $32 \times 97.92\ \text{MB} \approx 3.13\ \text{GB}$！若全走 HBM 显存（RTX 4090 带宽约 1 TB/s 量级），仅这一项就要约 $3\ \text{ms}$。实测能把 kernel 压到 $1.65\sim1.89\ \text{ms}$，离不开 L2 缓存（RTX 4090 L2 约 72 MB 量级）对这些重复坐标块的复用：连续的分片区间（每片约 6 MB）加上调度时相邻 CTA 尽量落在相近列区间，有利于 32 个行块读取同一段 \fn{c} 时在 L2 命中。此外 CUDA 线性化三维 grid 时\textbf{第 0 轴（\fn{pid_r}）变化最快}，连续调度的 32 个 CTA 恰好对应同一 \fn{pid_s} 下的 32 个不同 \fn{pid_r}，它们近乎同时读取相同的列段，与 L2 复用机制吻合（此点基于 CUDA grid 线性化顺序推断）。
+  \item \textbf{Launch 开销不能忽视}：单次 kernel 才 1.3–1.9 ms，Triton 的 Python launcher 准备参数和发射（含可能的第二次 \fn{torch.sum} kernel launch）在 CPU 端要花几十微秒。bench 脚本把 20 次测量连续发射再统一同步，能把部分 CPU 发射间隙藏进 GPU 队列里；但在端到端单步调用时（nsys 中测得 25 次 \fn{cuLaunchKernelEx} 总 CPU 耗时约 $0.2607$ ms），这部分开销是真实存在的。
+\end{itemize}
+
+\section{Graphed DW-ADMM 求解 Infra：把上千个小算子固化成流水线}
+\label{sec:pcg-infra}
+
+内层块求解器在 \src{joker-v2} 中的正式名称仍叫 SuperADMM / DW-ADMM（Dynamic-Weighting ADMM，动态权重 ADMM），代码在 \src{src/optim/admm.py} 和 \src{src/optim/superadmm_qp.py}。内层求解器的低延迟来自四层机制的配合：稠密张量接口保证精确 Jacobi 预条件、按损失特性分流二次化、固定步 PCG 配合 \fn{torch.compile} 与 CUDA Graph、以及窗口级证书停机。本节解释每一层各自消去哪种开销，逐函数实现见第 \ref{ch:optimizer} 章。
+
+\subsection{先把求解器接口改成“只收稠密张量”，把预条件修正}
+核矩阵向量作用也可以用 Python 闭包传入求解器，但那样无法直接提取矩阵对角线构造 Jacobi 预条件子，每次算子作用还要经过 lambda 与闭包变量查找。\src{joker-v2} 选择显式稠密矩阵契约，在 \fn{superadmm_box_qp}（\src{superadmm_qp.py:677-678}）入口处直接检查
+\begin{lstlisting}
+if not isinstance(K, Tensor):
+    raise TypeError("Joker-v2 QP solvers require a materialized dense K tensor")
+\end{lstlisting}
+传入非稠密 \fn{Tensor} 时直接抛出 \fn{TypeError}。而外层 \fn{gram(block)} 本来就会把 $b \times b$ 的块核矩阵物化成 Tensor（Flash 走 \fn{dense_block} 严格 FP32；非 Flash 若 \texttt{KernelMatvecOperator} 的 \fn{dense_bytes} 不超过 1 GiB 也调 \fn{.dense()} 物化，见 \src{optim/admm.py:16-24}——$b=2048$ 时 $2048^2 \times 4 = 16\ \text{MiB}$，远低于 1 GiB 上限）。
+
+稠密 \fn{K} 带来两个直接收益：
+\begin{enumerate}
+  \item 可以直接用 \texttt{torch.\allowbreak{}diagonal(K).\allowbreak{}unsqueeze(1) + hessian} 算出\textbf{精确的系统对角线} \fn{Qdiag}（\src{superadmm_qp.py:318, 524}）。在 PCG 里预条件逆对角 \fn{inv_diag} 用的是 \texttt{(Qdiag + shift).\allowbreak{}reciprocal()}，使预条件对角与真实系统矩阵 $K + \diag(h + \text{shift})$ 的对角一致（对 RBF 核对角 1 与 $\lambda=0.0078125$ 的微基准，实测 \texttt{qdiag\_mean = 1.0078125}）。
+  \item 在 PCG 内做矩阵乘时直接写 \fn{K @ p}（或 \fn{K @ d}），PyTorch 直接调用 cuBLAS 高度优化的稠密 SGEMM（或批量多右端 GEMM），避免每次算子作用重新组装闭包的开销，张量表达式也更容易被 CUDA Graph 捕获。
+\end{enumerate}
+
+\subsection{外层二次化路由：按损失特性分流}
+\label{sec:admm-routing}
+在 \src{src/optim/admm.py:101-138} 中，\texttt{SuperADMMOptimizer.\allowbreak{}minimize} 根据损失类型分流处理：
+
+\begin{table}[htbp]
+\centering
+\caption{不同 criterion 在 \fn{minimize} 中的内层路径}
+\label{tab:minimize-routing}
+\small
+\begin{tabularx}{\linewidth}{L{2.6cm}L{3.0cm}Y}
+\toprule
+损失类型 & \fn{n_sqp} 与系统路径 & 为什么这样设计 \\
+\midrule
+MSE（\fn{mse}，KRR） & \texttt{box\_\allowbreak{}kind == "unconstrained"} $\to$ \texttt{solve\_\allowbreak{}unconstrained\_\allowbreak{}cholesky}（\fn{n_sqp=1}） & 无盒约束且损失是二次的，块子问题就是一个纯线性方程组 $(K_{BB} + \frac1c I)\alpha_B = Y$，一次 Cholesky 分解精确解出，\textbf{完全不用 ADMM}，也不用迭代到收敛。 \\
+Huber（\fn{huber}）与 L2-SVM（\fn{svm}） & \texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic=True} $\to$ \fn{n_sqp=1}，带盒约束走 \texttt{superadmm\_\allowbreak{}box\_\allowbreak{}qp} & 对偶块表达式本身就是二次项加盒约束（见表 \ref{tab:criteria-overview}），一次 QP 求解就是解精确块目标，不需要外层反复二次化。主块走 CUDA Graph，尾块走 Cholesky-DWADMM。 \\
+LogLoss（\fn{log}） & \texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic=False} $\to$ 跑 \fn{max_iter}（外层传入 \fn{max_iter_subprob}，默认 1）轮 SQP & 对数熵项是非二次的光滑函数，每轮在当前点用 \fn{hess} 构造二次模型（线性项 \fn{Y}）解 box-QP 得到候选 \fn{candidate}；\textbf{只有真实块目标下降}（\fn{new_f < old_f}）且有限才用 \fn{torch.where} 接受该列，否则保留旧值。整个接受判断在 GPU 上用张量完成，不做 Python 分支同步。 \\
+SVR（\fn{svr}）或 \fn{mu_low=None} & 强制改为 \texttt{stop\_\allowbreak{}mode="kkt", use\_\allowbreak{}graph=False}，走 \fn{_solve_eager} & \fn{hess} 返回全零（\fn{mu_low=None}），没有正强凸下界无法使用 \fn{eps_cert} 证书，因此回退用原始/对偶残差判据的 eager 自适应 PCG。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{固定步 Jacobi-PCG 相对 Cholesky 与自适应 PCG 的取舍}
+回到 ADMM 的 $x$-更新子问题：每一轮 ADMM 要解一个线性系统
+\begin{equation}
+  \underbrace{\big(K + \diag(h + \sigma + R)\big)}_{M:\ n \times n} X_{\text{new}}
+  = \underbrace{\sigma X + R \odot Z - \text{Ydual} + Y}_{\text{rhs}:\ n \times m}.
+\end{equation}
+这个矩阵 $M$ 是对称正定的（$K$ 半正定，$h \ge 0$，$\sigma = 10^{-6} > 0$，$R > 0$，所以最小对角偏移也严格为正），适合用 PCG（预条件共轭梯度法）。问题是 PCG 怎么用？
+
+\begin{enumerate}
+  \item \textbf{为什么不每轮用 Cholesky 直接精确解？}
+    Cholesky 分解一个 $b \times b$ 矩阵的计算量约为 $\frac13 b^3$（$b=2048$ 时约 $2.86 \times 10^9$ 次乘加操作），而且要先把每列不同的对角偏移 \fn{shift}（形状 $(b, m)$）展开成 $m$ 个 $(b, b)$ 矩阵（当 $m=10$ 时就是 $(10, 2048, 2048)$，约 160 MB 显存）逐个分解，复杂度 $O(m b^3)$。同时动态权重 $R$ \textbf{每一轮 ADMM 都在变}，矩阵 $M$ 每轮更新，无法分解一次后反复回代。
+    相比之下，一次 PCG 迭代只需一次矩阵乘法 \fn{K @ d}（$b \times b$ 乘 $b \times m$，cuBLAS GEMM，复杂度 $O(b^2 m)$）加上若干向量逐元素操作——单轮 PCG 的 $b \times b$ 乘 $b \times m$ GEMM 复杂度为 $O(b^2 m)$，远低于 $O(b^3)$ 分解，且规则稠密运算适合 GPU 并行。
+  \item \textbf{为什么可以只跑固定 10 步（\fn{cg_steps=10}）而不解到线性残差收敛？}
+    ADMM 是一个\textbf{外层迭代算法}，它的 $x$ 更新并不要求每一步都把线性系统精确解到小数点后 8 位（即非精确 ADMM，inexact ADMM）：随着 ADMM 的进行，第 $k$ 轮和第 $k+1$ 轮的矩阵对角偏移 \fn{R} 和右端项 \fn{rhs} 变化越来越小。同时，每一轮 PCG 都\textbf{warm start}——直接用上一轮 ADMM 的解 \fn{X} 作为本轮线性系统的初始猜测 \fn{p = X.clone()}（\src{superadmm_qp.py:239}）！由于相邻两轮右端项与对角偏移变化小，上一轮解已接近本轮解，warm start 后只需少量共轭梯度步即可得到足够好的 $X_{\text{new}}$。
+  \item \textbf{固定步数在 Infra 上带来的决定性好处}：若按残差阈值提前退出，循环内必须执行 \texttt{if norm(r) <= crit: break}，既触发 GPU$\to$CPU 同步，又使每次执行的 kernel 数不确定，\textbf{无法被 CUDA Graph 捕获}（图录制的是固定 kernel 序列）。
+    而固定 \fn{cg_steps} 的 \fn{_fixed_pcg}（\src{superadmm_qp.py:237-260}）没有任何提前退出、没有任何残差阈值比较、没有任何 \fn{.item()}：循环体就是纯粹的 \fn{K @ d}、\fn{sum}、\fn{where}、\fn{addcmul_} 等张量操作，步数 \fn{cg_steps} 是 Python int，追踪时直接展开 10 次。连“万一除数为 0”也用 \texttt{torch.\allowbreak{}where(valid, .\allowbreak{}.\allowbreak{}.\allowbreak{})} 做无分支兜底。于是它既消除了同步，又天然满足 \texttt{torch.\allowbreak{}compile(fullgraph=True)} 和 CUDA Graph 捕获的条件。完整源码见清单 \ref{lst:fixed-pcg}。
+
+    PCG 的几何图像可以这样说（代数细节见 \ref{ch:optimizer} 章）：解 $Mp = \text{rhs}$ 等价于求二次函数 $f(p) = \frac12 p^\top M p - \text{rhs}^\top p$ 的最小值点。残差 \fn{r = rhs - Mp} 是该点的负梯度方向；当二次曲面的等高面被拉成狭长的椭球（条件数大）时，纯梯度下降会在谷底两侧反复振荡。Jacobi 预条件（乘 \fn{inv_diag}）按各坐标曲率尺度缩放残差，共轭方向修正项 \fn{beta} 则使新方向与已搜索方向在 $M$ 内积下正交，避免重复搜索同一方向。这里每一行 \fn{hessian + shift} 乘 \fn{p} 就是给对角项单独做向量乘法，\textbf{从不显式构造 $b \times b$ 的对角矩阵}（省显存也省内存带宽）。\fn{addcmul_(t1, t2)} 是 PyTorch 的原位张量乘加：\texttt{self += alpha * t1 * t2}，比拆成两次乘法和一次加法更省临时张量。\fn{valid} 保护则是防止极端病态下 \fn{dBd} 或 \fn{rz} 接近机器最小正浮点数 \fn{tiny}（约 $1.18 \times 10^{-38}$）时除出 \fn{inf} 或 \fn{NaN}——分母非法时步长直接给 0。
+\end{enumerate}
+
+\subsection{动态权重 $R$：让惩罚系数随活跃集自适应伸缩}
+每一轮 ADMM 投影得到 $Z$ 后，会检查每个坐标是否顶在盒边界上（\texttt{at\_\allowbreak{}bound = (Z <= lower) | (Z >= upper)}）：
+\begin{itemize}
+  \item 如果 $Z_i$ 落在边界上（说明这个坐标很可能是一个“活跃约束”——最优解本来就该贴在这个边界值上），就把它的惩罚系数 $R_i$ 乘以增长因子 \fn{alpha}$=8$（封顶在 \fn{rbound}$=10^4$）；
+  \item 如果 $Z_i$ 在区间内部（非活跃约束，最终值不贴在边界上），就把 $R_i$ 除以 $8$（下限 \fn{1/rbound}$=10^{-4}$）。
+\end{itemize}
+
+机制依据是 ADMM 的二次罚项 $\frac{R}{2}\norm{X - Z}^2$ 把未投影的 $X$ 拉向投影后的 $Z$。对于最终应该固定在边界上的坐标，$R_i$ 越来越大，相当于增大该坐标约束的二次罚权重，加快 $X_i$ 贴合边界；对区间内部的自由坐标减小 $R_i$，则防止惩罚系数整体暴涨导致 $M = K + \diag(h + \sigma + R)$ 条件数恶化（当 $R$ 达到数万乃至更高时，巨大的对角项会淹没 $K$ 的曲率信息，使 PCG 收敛变慢）。增大活跃坐标的惩罚、放松自由坐标的惩罚，这就是动态权重名称的来源。默认增长因子 $8$ 远大于 1，能在很少几轮 ADMM 内迅速完成活跃集区分。
+
+图化版本还有一个与静态图兼容相关的细节：在 \fn{body()}（\src{superadmm_qp.py:484-488}）里，上下限直接写成固定的标量常数 \fn{rbound}：
+\begin{lstlisting}
+self.R.copy_(torch.where(
+    at_bound,
+    torch.clamp(self.R * alpha_grow, max=rbound),
+    torch.clamp(self.R / alpha_grow, min=1.0 / rbound),
+))
+\end{lstlisting}
+由于 \fn{rbound} 在构造 \fn{GraphedDWADMM} 时是一个 Python 浮点数（$10^4$），它是被当作编译期常数写进图里的；而状态 \fn{self.R} 本身是一块固定地址的张量缓冲。这样图内执行时所有操作都是固定的张量地址 + 固定常数，不需要读取外部的 \fn{bound} 向量张量。
+
+\subsection{用 \fn{eps_cert} 证书提前退出：只把块解到“够好”}
+\label{sec:eps-cert}
+旧版把原始与对偶残差阈值压到 \fn{eps_abs=1e-8}，常把 ADMM 推到数百轮。而在外层块坐标下降中，每个块都会在后续迭代中被反复重访，单块早期迭代的目标下降贡献了大部分收益，把残差从 $10^{-3}$ 继续压到 $10^{-8}$ 的边际收益很低。
+
+因此默认停机模式是 \texttt{stop\_\allowbreak{}mode="eps\_\allowbreak{}cert"}，每 \fn{window} 轮 ADMM 调一次 \fn{compute_eps_cert}（\src{superadmm_qp.py:263-281}）计算一个 0 到 1 之间的数 \fn{eps_cert}，当\textbf{所有列}的 \texttt{eps\_\allowbreak{}cert <= eps\_\allowbreak{}target}（默认 $0.25$）时就停。代码按如下步骤计算该证书：
+
+\begin{enumerate}
+  \item 设内层本次求解起点的目标值为 $f_0$（在入口处算一次后固定不变，\src{superadmm_qp.py:319}），当前投影可行点 $Z$ 的目标值为
+    \[
+      f_Z = \frac12 \sum_{i,j} Z_{ij}(K Z + h \odot Z)_{ij} - \sum_{i,j} Y_{ij} Z_{ij},
+      \qquad \text{已实现下降量 } D = f_0 - f_Z.
+    \]
+  \item 构造把拉格朗日乘子投影到盒约束法锥方向的向量 \fn{nu}：当 $Z \ge \text{upper}$ 且 \fn{Ydual} $>0$（贴在上界且乘子向上）或 $Z \le \text{lower}$ 且 \fn{Ydual} $<0$（贴在下界且乘子向下）时取 \fn{Ydual}，其余位置取 $0$。残差为 \fn{residual} $= QZ - Y + \text{nu}$，记其按列平方和为 $\norm{r_j}_2^2 = \text{residual2}_j$。
+  \item 证书公式（\src{superadmm_qp.py:274-280}）为
+    \[
+      \texttt{eps\_cert}_j =
+      \begin{cases}
+        \min\!\left(1,\ \dfrac{2 \norm{r_j}_2^2}{\mu_{\text{low}} \cdot D_j}\right), & D_j > 0,\\[6pt]
+        0 \text{（若 } \norm{r_j}_2^2 = 0 \text{）否则 } 1, & D_j \le 0.
+      \end{cases}
+    \]
+\end{enumerate}
+
+公式各项对应明确的几何量：分子 $\norm{r_j}_2^2$ 是加上边界法锥修正后的一阶梯度残差平方和，分母 $D_j = f_0 - f_{Z,j}$ 是从本次求解起点已经实现的目标下降量。代入 $D_j > 0$ 分支，$\texttt{eps\_cert}_j \le 0.25$ 等价于 $\norm{r_j}_2^2 \le \mu_{\text{low}} D_j / 8$，即一阶残差平方能量相对于已实现下降足够小。
+
+实测表明该判据相当保守：在 \src{bench_dwadmm.py} 对照中，停机阈值为 \fn{eps_target=0.25}，而用高精度 Cholesky 参考解独立计算的真实相对误差 \fn{true_eps} $= (f_{\text{best}} - f_{\text{ref}}) / (f_0 - f_{\text{ref}})$ 仅为 \textbf{$3.29 \times 10^{-7}$}（\fn{cg_steps=8} Graph 版）。提前停机既减少了 ADMM 轮数，又保留了 $10^{-7}$ 量级的实际精度。
+
+为避免中途迭代质量回落或数值发散污染返回值，代码维护 \fn{best_f} 和 \fn{best_Z}：只在 \fn{fZ < best_f} 且 \fn{isfinite(fZ)} 且 \fn{Z} 全部有限时更新（\fn{_update_best}，\src{superadmm_qp.py:284-288}）。因为 \fn{best_Z} 记录的始终是经过 \texttt{torch.\allowbreak{}clamp(.\allowbreak{}.\allowbreak{}.\allowbreak{}, lower, upper)} 投影过的点 \fn{Z}，所以返回的 \fn{Z_best} \textbf{盒约束违反量严格等于 0.0}（旧版返回的是未投影的末轮 \fn{X}）。外层 \fn{minimize} 拿到 \fn{Z_best} 后还会再 clamp 一次并用 \texttt{torch.\allowbreak{}where(accept, candidate, alpha)} 把关（\src{admm.py:129-138}），构成三层盒约束可行保护。
+
+\subsection{\fn{torch.compile} 与 CUDA Graph：解决两种不同的慢}
+\label{sec:graph-infra}
+代码默认同时开启 \fn{use_graph=True} 与 \fn{compile_pcg=True}，因为这两项技术分别消除两种不同的开销：
+\begin{itemize}
+  \item \textbf{kernel 之间的显存往返（带宽与融合问题）}由 \fn{torch.compile}（Inductor）消除；
+  \item \textbf{kernel 发射次数过多、CPU 分发跟不上 GPU 执行（launch-bound 问题）}由 CUDA Graph 消除。
+\end{itemize}
+只用 \fn{torch.compile} 时，kernel 数量减少，但每次执行仍需 Python wrapper 逐个提交节点；只用 CUDA Graph 时，发射开销消失，图里录下的仍是未融合的小 kernel，中间向量依旧在 HBM 与寄存器之间往返。两者组合才能同时消去发射开销与未融合中间张量的访存。图 \ref{fig:graph-timeline} 对比了三种执行模式下 GPU 时间线的结构。
+
+\begin{figure}[htbp]
+\centering
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[font=\footnotesize, >=Stealth]
+\node[anchor=west, font=\small\bfseries] at (0, 2.8) {(a) Eager 固定步 PCG：无 PCG 内同步，但仍逐个 launch 未融合小 kernel};
+\foreach \i in {0,...,14} {
+  \pgfmathsetmacro{\xx}{\i*0.85}
+  \draw[fill=blue!35, draw=blue!60] (\xx, 1.75) rectangle ++(0.68, 0.55);
+  \draw[fill=orange!40, draw=orange!70] (\xx+0.7, 1.75) rectangle ++(0.11, 0.55);
+}
+\node[anchor=west] at (13.0, 2.025) {橙=发射间隙};
+\node[anchor=west] at (0, 1.35) {12 轮 ADMM，微基准中位耗时 41.4--43.3 ms};
+
+\node[anchor=west, font=\small\bfseries] at (0, 0.6) {(b) 未融合 CUDA Graph：一次 replay 连续执行一个 window};
+\draw[fill=blue!35, draw=blue!60] (0, -0.45) rectangle ++(9.2, 0.55);
+\node at (4.6, -0.175) {4 轮 ADMM（含 PCG 与投影更新）};
+\draw[fill=orange!40, draw=orange!70] (9.35, -0.45) rectangle ++(2.1, 0.55);
+\node at (10.4, -0.175) {图外证书检查};
+\node[anchor=west] at (12.0, -0.175) {中位 4.39 ms};
+\node[anchor=west] at (0, -0.85) {launch 开销基本消失，但图内仍是未融合的小 kernel，中间向量仍要往返显存};
+
+\node[anchor=west, font=\small\bfseries] at (0, -1.55) {(c) \fn{torch.compile} + CUDA Graph：PCG 向量算子先被 Inductor 融合再录进图};
+\draw[fill=green!35, draw=green!60!black] (0, -2.6) rectangle ++(5.4, 0.55);
+\node at (2.7, -2.325) {融合后的少量 kernel 节点};
+\draw[fill=orange!40, draw=orange!70] (5.55, -2.6) rectangle ++(2.1, 0.55);
+\node at (6.6, -2.325) {图外证书检查};
+\node[anchor=west] at (8.2, -2.325) {\textbf{中位 2.5005 ms}（相对 (a) 约 17 倍加速）};
+\node[anchor=west] at (0, -3.05) {注：横条宽度仅为结构示意，不按真实毫秒比例绘制；数值来自对应微基准 JSON};
+\end{tikzpicture}%
+}
+\caption{三种执行模式下 GPU 时间线的对比示意（非严格等比例）}
+\label{fig:graph-timeline}
+\end{figure}
+
+\subsubsection{\fn{torch.compile(fullgraph=True)} 具体编译了什么？}
+看 \src{superadmm_qp.py:468}：
+\begin{lstlisting}
+pcg_fn = torch.compile(_fixed_pcg, fullgraph=True) if compile_pcg else _fixed_pcg
+\end{lstlisting}
+编译范围限定在 \textbf{\fn{_fixed_pcg} 一个函数}，外层 \fn{body()} 的 sweep 循环、\fn{compute_eps_cert} 与 \fn{minimize} 均不经过 Dynamo 编译。
+
+为什么 \fn{_fixed_pcg} 能加上 \fn{fullgraph=True}（强制要求整张计算图没有任何断点）？
+\begin{itemize}
+  \item \fn{fullgraph=True} 告诉 PyTorch Dynamo：如果追踪这个 Python 函数时发现无法捕获进单张计算图的 Python 操作（比如调用了数据依赖的 \fn{if}、打印了 GPU 张量、产生了 graph break），不要跳过或回退到 eager，而是直接报错。这使任何意外引入的 Python 副作用在首次编译时立即暴露。
+  \item \fn{_fixed_pcg} 内部所有语句都是纯张量操作；唯一的 Python 控制流是 \texttt{for \_\allowbreak{} in range(cg\_\allowbreak{}steps)}，而 \fn{cg_steps} 传入时是普通 Python \fn{int}（10 或 8），Dynamo 追踪时会把它\textbf{静态展开成 10 段连续的张量计算图}。\fn{if} 语句一个没有，所有条件分支都已写成 \texttt{torch.\allowbreak{}where(valid, a, b)}。
+  \item Dynamo 把捕获到的图交给 PyTorch 的编译后端 \textbf{Inductor}。Inductor 做 pattern 匹配和算子融合：例如 PCG 中紧挨着的一串 \fn{r}、\fn{z}、\fn{rz_new}、\fn{beta}、\fn{d} 更新等逐元素/列归约操作，会被融合生成成\textbf{一个或少数几个 Triton kernel}——中间变量 \fn{z}、\fn{rz} 等直接保留在寄存器中供后续操作复用，无需写回 HBM 再读回。而 \fn{K @ d} 这种大矩阵乘法 Inductor 不会自己写 Triton 代替 cuBLAS，而是继续调用外部 cuBLAS GEMM kernel。
+\end{itemize}
+
+融合的实测收益在多目标情形尤其明显：在 $b=2048, m=10$（10 列多目标）的基准中：同样是 CUDA Graph，未编译 PCG 的 Graph 耗时 \textbf{6.406820 ms}，开启 \fn{compile_pcg=True} 后降到 \textbf{3.226466 ms}（加速约 \textbf{1.99 倍}），代价是捕获（含编译）时间从 $0.089\ \text{s}$ 增加到 $4.660\ \text{s}$（见 \src{reports/dwadmm_b2048_m10.json} 与 \fn{..._compile.json}）。$m=10$ 时逐元素算子（\fn{addcmul}、\fn{where}、归约）处理的数据量随列数增长，融合省下的中间张量访存与 kernel 数随之放大，而共享矩阵的 $K@d$ GEMM 开销不变。增加的约 4.5 秒捕获/编译耗时只在首次遇到该配置时发生一次，在 10,000 步训练中摊薄后极小。
+
+\subsubsection{CUDA Graph 捕获了什么？\fn{window=4} 是什么意思？}
+代码在 \fn{GraphedDWADMM}（\src{superadmm_qp.py:430-583}）中实现 CUDA Graph 封装。\fn{window} 参数（默认 4）的含义是：\textbf{把 4 个完整的 ADMM sweep 作为一个窗口打包捕获成一张图}。
+
+一次 \texttt{self.graph.replay()}（回放）在 GPU 上会连续执行多少工作？因为每个 sweep 内部跑固定 \fn{cg_steps} 次 PCG 迭代，所以一个 window 包含
+\[
+  \texttt{window} \times \texttt{cg\_steps} = 4 \times 10 = 40\ \text{个 PCG 内步（或微基准 cg=8 时的 } 4\times 8=32 \text{ 个）}
+\]
+以及 4 次 $Z$ 的 clamp 投影、4 次 \fn{Ydual} 对偶上升、4 次 \fn{R} 动态权重更新——全部在一次图提交里跑完，中途没有任何 Python 循环解释、没有任何 PyTorch dispatcher 分发。
+
+\subsubsection{静态内存地址约束与 warmup 的必要性}
+CUDA Graph 录制的是每个 kernel 启动时传入的\textbf{指针数值（内存地址）}和节点间依赖关系。回放时 GPU 直接按录制时固化的地址读取数据，不会重新解析 Python 属性。\fn{self.K = Q} 只是把 Python 属性名绑定到一块新张量的新地址，图中的 kernel 仍读旧地址——不报错、数值有限，却算的是上一块旧矩阵。
+
+因此 \src{GraphedDWADMM} 严格遵守静态缓冲契约（\src{superadmm_qp.py:454-466, 490-498, 519-536}）：
+\begin{enumerate}
+  \item \textbf{构造阶段一次性预分配全部固定地址的静态缓冲}：包括 \fn{self.K} $(b, b)$、\fn{self.hessian}、\fn{self.Qdiag}、\fn{self.Y}、\fn{self.lower}、\fn{self.upper}、\fn{self.X}、\fn{self.Z}、\fn{self.Ydual}、\fn{self.R}、\fn{self.best_Z}（形状均为 $(b, m)$），以及 \fn{self.best_f}、\fn{self.bound}（形状 $(m,)$）。所有缓冲 dtype 都是 FP32，常驻显存。
+  \item \textbf{在非默认侧流上 warmup 3 次}（第 490--495 行）：
+    \begin{lstlisting}
+stream = torch.cuda.Stream(device=self.device)
+stream.wait_stream(torch.cuda.current_stream(self.device))
+with torch.cuda.stream(stream):
+    for _ in range(3):
+        body()
+torch.cuda.current_stream(self.device).wait_stream(stream)
+    \end{lstlisting}
+    CUDA 图捕获期间禁止触发显存新分配（\fn{cudaMalloc}）、禁止未同步的跨流依赖与隐藏的 CPU 同步。若捕获前不先运行几遍 \fn{body()}，首次执行时的 cuBLAS 句柄初始化、Inductor Triton kernel 编译与 autotune、cuBLAS workspace 分配都会在捕获中触发并导致失败。在专用侧流上跑 3 遍使惰性初始化、JIT 编译与内存池预热全部提前完成；两次 \fn{wait_stream} 保证侧流等待默认流已有任务、默认流再等待 warmup 完成，顺序严格衔接。
+  \item \textbf{正式录制}：
+    \begin{lstlisting}
+self.graph = torch.cuda.CUDAGraph()
+with torch.cuda.graph(self.graph):
+    body()
+\end{lstlisting}
+    在上下文内再跑一遍 \fn{body()}（即 \fn{window=4} 个 sweep），PyTorch 把期间提交的所有 kernel 记录进 \fn{self.graph}，并使用图专用的私有内存池保存捕获期的临时张量，其地址在图的整个生命周期内保持不变。
+  \item \textbf{每次 \fn{solve(...)} 用原位拷贝（\fn{copy_}）注入新数据}：外层换了一个新的块 $B$，\fn{K_BB} 和 \fn{Y} 等都变了，代码执行的是 \fn{self.K.copy_(Q)}、\texttt{self.hessian.copy\_\allowbreak{}(...)}（或 \fn{zero_()}）、\texttt{self.Qdiag.copy\_\allowbreak{}(torch.diagonal(self.K).unsqueeze(1) + self.hessian)}、\fn{self.Y.copy_(Y)}、\texttt{self.lower.copy\_\allowbreak{}(lower)}、\texttt{self.upper.copy\_\allowbreak{}(upper)}。因为 \fn{copy_} 把新数值\textbf{写入原地址}，缓冲地址保持不变，图内 kernel 读取到的就是新块数据。同时重置迭代状态：\texttt{self.X.copy\_\allowbreak{}(initial)}、\texttt{self.Z.copy\_\allowbreak{}(initial)}、\fn{self.Ydual.zero_()}、\fn{self.R.fill_(rho0)}、重算起点目标 \fn{f0} 并 \texttt{self.best\_\allowbreak{}f.copy\_\allowbreak{}(f0)}、\texttt{self.best\_\allowbreak{}Z.copy\_\allowbreak{}(initial)}。
+    （注意形参命名：\texttt{GraphedDWADMM.solve} 第一个参数形参名叫 \fn{Q}，但看顶层 \fn{superadmm_box_qp} 第 711 行的调用 \texttt{graph.solve(K, Y, ...)} 可知，传进来的实际是块核矩阵 \fn{K_BB} 本身；\fn{hessian} 单独通过 \fn{extra_diag} 传入再 \fn{self.hessian.copy_} 保存。所以图里 \fn{self.K} 存的是不含对角 Hessian 的 $\Kmat_{BB}$，与 eager 版变量定义一致。）
+
+    \begin{shapebox}[静态缓冲注入产生的显存拷贝有多大？]
+      每次调用 \fn{solve} 做这些 \fn{copy_} 会产生设备到设备（D2D）的显存拷贝。在 MSD Huber 25 步稳态的 nsys 统计中（\src{reports/msd_huber_final_nsys_analysis.json}），D2D memcpy（\fn{copy_kind=8}）一共发生了 441 次（平均每步约 17.6 次），总字节数约 $421.86\ \text{MB}$，而总耗时只有 \textbf{0.733 ms}（25 步合计，平均每步约 $0.029\ \text{ms}$，占总 wall time 不到 0.6\%）。每步约 $0.029\ \text{ms}$ 的 D2D 拷贝开销，换取了 10,000 个外层步对同一张编译图的复用。
+    \end{shapebox}
+\end{enumerate}
+
+\subsubsection{图外保留的唯一同步及其代价}
+看 \texttt{GraphedDWADMM.solve} 的主循环（\src{superadmm_qp.py:540-559}）：
+\begin{lstlisting}
+for window in range(1, (max_iter + self.window - 1) // self.window + 1):
+    self.graph.replay()
+    iterations = min(window * self.window, max_iter)
+    eps, fZ = compute_eps_cert(self.K, self.Y, self.Z, self.Ydual,
+                               self.lower, self.upper, f0, mu_low,
+                               extra_diag=self.hessian)
+    better = (fZ < self.best_f) & torch.isfinite(fZ) & torch.isfinite(self.Z).all(dim=0)
+    self.best_f.copy_(torch.where(better, fZ, self.best_f))
+    self.best_Z.copy_(torch.where(better.unsqueeze(0), self.Z, self.best_Z))
+    converged = eps <= eps_target
+    if bool(converged.all()) or iterations >= max_iter:
+        break
+\end{lstlisting}
+
+注意两个设计取舍：
+\begin{enumerate}
+  \item \textbf{停机判断放在图外面（eager 模式跑 \fn{compute_eps_cert}）}。停机条件 \texttt{bool(converged.all())} 本质上需要把“是否收敛”这个布尔答案告诉 CPU（CPU 才能决定还要不要再调一次 \fn{graph.replay()}，或者接着做外层的张量操作）。CUDA Graph 是固定指令序列，自身无法依据计算结果跳出外层回放循环。所以代码把图内的部分限定为纯迭代的 \fn{body()}（4 个 sweep 做完即停），把 \fn{compute_eps_cert}（含一次 $K Z$ GEMM 和目标差计算）放在每个窗口回放结束之后执行。
+  \item \textbf{保留的同步被压缩到了每窗口一次，且只传 1 字节}。唯一剩下的同步点是第 558 行的 \texttt{bool(converged.all())}：它把 GPU 上的一个布尔标量拷回 CPU（D2H memcpy，大小\textbf{恰好 1 字节}），伴随一次 \texttt{cudaStreamSynchronize}。
+    nsys 在 \fn{STEADY_STATE_25}（25 个外层步，区间总墙钟 $142.554568\ \text{ms}$）里的真实统计如下：
+    \begin{itemize}
+      \item \fn{cudaGraphLaunch}：\textbf{47 次}（CPU API 总耗时 $1.67\ \text{ms}$）——意味着 25 个外层步总共只跑了 47 个 ADMM window，平均每个外层步 \textbf{1.88 个 window}，即大约 \textbf{7.5 个 ADMM sweep} 就触发了 \fn{eps_cert <= 0.25} 提前停机（远没用满 \fn{admm_max_iter=60}）；
+      \item D2H memcpy（\fn{copy_kind=2}）：\textbf{47 次，总字节数恰好 47 字节}（每窗口 1 字节），GPU 传输总耗时 $0.0546\ \text{ms}$；
+      \item \texttt{cudaStreamSynchronize}：\textbf{47 次}（CPU 侧累计阻塞 $0.3205\ \text{ms}$），与窗口检查严格一一对应；
+      \item \texttt{cudaDeviceSynchronize}（全设备排空）：只有 \textbf{1 次}（整个 25 步稳态区间结束时的那一次）。
+    \end{itemize}
+    相比每次 PCG 迭代检查残差的同步方式（每步 1--2 次同步），这里至少隔 $4 \times 8 = 32$ 个 PCG 内步（默认配置 $4 \times 10 = 40$ 个）才同步一次，同步频率下降 \textbf{2 到 3 个数量级}；25 步窗口检查累计的 CPU 阻塞总时间 0.32 ms 占 142.55 ms 区间不到 $0.23\%$。
+\end{enumerate}
+
+\subsection{执行加速的归因：CUDA Graph 与 compile 各贡献多少？}
+在同一组固定 12 轮 ADMM 的微基准条件（$b=2048, m=1, \lambda=2^{-7}$）下，表 \ref{tab:dwadmm-decomp} 把单次块求解耗时按“Eager 固定步 PCG $\to$ CUDA Graph 回放 $\to$ Graph + Inductor 编译融合”三步拆开对照，使执行方式的贡献与迭代轮数解耦（数据来源：\src{benchmarks/bench_dwadmm.py} 与 \src{reports/} JSON）。
+
+\begin{table}[htbp]
+\centering
+\caption{DW-ADMM 各改进组合的独立微基准对照（$b=2048$，来源：\src{reports/dwadmm_b2048_*.json}）}
+\label{tab:dwadmm-decomp}
+\small
+\begin{tabularx}{\linewidth}{Y L{1.7cm}rrrr}
+\toprule
+执行配置 & \fn{cg_steps} & PCG 编译 & 中位耗时 ms & ADMM 轮数 \\
+\midrule
+Eager 固定步 PCG（无 Graph） & 8 & 否 & 41.405858 & 12 \\
+Eager 固定步 PCG（编译版同进程对照） & 8 & 是 & 43.333997 & 12 \\
+CUDA Graph（未融合 PCG） & 8 & 否 & 4.390119 & 12 \\
+CUDA Graph + 编译 PCG（正式验收） & 8 & 是 & \textbf{2.500505} & 12 \\
+CUDA Graph（未融合 PCG），$m=10$ & 8 & 否 & 6.406820 & 12 \\
+CUDA Graph + 编译 PCG，$m=10$ & 8 & 是 & \textbf{3.226466} & 12 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+这组对照给出三条结论：
+\begin{enumerate}
+  \item \textbf{同样跑 12 轮 ADMM 时，纯执行工程（Graph + compile）贡献了从约 41.4–43.3 ms 到 2.50 ms 的约 16–17 倍加速}：其中单加 CUDA Graph（未编译 PCG）就把 41.41 ms 降到 4.39 ms（约 \textbf{9.43 倍}），主要消去 Python 循环与 kernel launch 开销；再叠加 \fn{torch.compile} 融合 PCG 向量算子，从 4.39 ms 进一步压到 2.50 ms（额外约 \textbf{1.76 倍}），进一步消去未融合 kernel 的显存往返与部分 kernel 节点。
+  \item \textbf{数值与算法层面的设计决定迭代轮数本身}：前四行同为 12 轮 ADMM 时从 $41.41$ ms 降至 $2.50$ ms 的约 16.6 倍是纯粹的执行加速；而实际训练中的总耗时还取决于需要跑多少轮 ADMM。精确 Jacobi 对角 \fn{Qdiag} 保证预条件尺度正确，\fn{n_sqp=1} 让二次损失一步求解，\fn{eps_cert} 窗口证书使平均 ADMM 轮数远低于上限（MSD Huber 实测平均每步约 7.5 个 sweep，远低于 \fn{admm_max_iter=60}），并避免每轮额外的 \fn{K @ X} 残差 GEMM 与 \fn{.item()} KKT 同步。
+  \item \textbf{为什么微基准默认 \fn{cg_steps=8} 最快，生产默认却是 \fn{cg_steps=10}？}
+    独立 inner 微基准扫参（\fn{window=4}）中，\fn{cg_steps} 为 4、6、8、10、12、16 时 Graph 耗时分别约为 10.83、6.44、\textbf{4.39}、5.17、9.59、6.49 ms（对应 ADMM 轮数 32、24、12、12、12、8）——\fn{cg=8} 恰好处于“每轮 ADMM 多走 2 步 PCG 即可少跑一轮 ADMM”的收益峰值。但在真实端到端 MSD Huber 任务（\src{reports/msd_huber_delta1_5_cg*_checkpoints.json}）上，首次在验证 checkpoint 达到 \fn{rel_err} 阈值所需的纯训练时间：\fn{cg=4} 约 $15.56\ \text{s}$（第 2000 步首次达标），\fn{cg=6} 约 $11.44\ \text{s}$（第 2000 步），\fn{cg=10} 约 \textbf{$11.29\ \text{s}$}（第 2000 步，且最终总耗时 \textbf{38.18 s}）。真实数据块的相关结构比随机合成 QP 更强，多 2 步 PCG 提升的内层解质量能加快外层收敛，因此生产默认 \fn{--cg-steps} 取 10（完整数据见 \ref{sec:results-dwadmm} 节）。
+
+    \begin{caveatbox}[微基准与生产默认参数的差异]
+    \src{README.md:50} 的 DW-ADMM 微基准配置为 \texttt{cg\_\allowbreak{}steps=8, window=4}，生产 CLI 默认 \fn{--cg-steps} 为 10。表 \ref{tab:dwadmm-decomp} 中 $2.500505$ ms 对应前者（文件 \src{reports/dwadmm_b2048_cg8_compile_gpu5.json}），不是默认 \fn{cg_steps=10} 的直接测量值。
+    \end{caveatbox}
+\end{enumerate}
+
+\subsection{三条回退路径的触发条件与理由}
+在 \fn{superadmm_box_qp}（\src{superadmm_qp.py:680-724}）中，满足以下全部条件才走缓存的 CUDA Graph（\fn{can_graph} 为真且 \fn{graph_cache} 非空）：
+\begin{enumerate}
+  \item \texttt{stop\_\allowbreak{}mode == "eps\_\allowbreak{}cert"} 且 \fn{use_graph=True}；
+  \item 数据在 CUDA 上且 \texttt{Y.\allowbreak{}dtype == torch.\allowbreak{}float32}（FP64 验证路径自动走 eager）；
+  \item \fn{max_iter} 对 \fn{window} 取模等于 0（默认 $60 \% 4 = 0$）；
+  \item \texttt{main\_\allowbreak{}block\_\allowbreak{}size is None or n == main\_\allowbreak{}block\_\allowbreak{}size}。
+\end{enumerate}
+
+不满足条件时进入三条回退分支，各有明确约束：
+\begin{itemize}
+  \item \textbf{尾块（$n \neq \text{main\_block\_size}$）且 \texttt{stop\_\allowbreak{}mode="eps\_\allowbreak{}cert"}}：走 \texttt{solve\_\allowbreak{}cholesky\_\allowbreak{}box\_\allowbreak{}qp}（\src{superadmm_qp.py:585-654}）。块大小与主块不同意味着张量 shape 变了，单独为它捕获并缓存一张 CUDA Graph 需额外支付数秒捕获时间与一块私有显存池，而连续切分下尾块最多只有一块（比如 $N=463{,}715$、$b=2048$ 时，$463715 \bmod 2048 = 867$，尾块只有 867 行），捕获收益有限。尾块仍在 DW-ADMM 外环更新 $Z, \text{Ydual}, R$，只是把内层线性系统换成 \textbf{Cholesky 精确分解}（$m=1$ 分解单个 $n \times n$；$m>1$ 预生成 $(m, n, n)$ 的批量矩阵做 \texttt{torch.linalg.cholesky} 批量分解），小规模尾块上 $O(n^3)$ 代价可控，同时保持与 Graph 版一致的 \fn{eps_cert} 证书和 \fn{Z_best} 语义（单测验证与 eager 版结果差在 $10^{-5}$ 内）。
+  \item \textbf{非整窗（\fn{max_iter} 对 \fn{window} 取模不等于 0）}：不走 Graph，直接走 \fn{_solve_eager}。因为图每次回放固定执行 \fn{window} 个 sweep，如果 \texttt{max\_\allowbreak{}iter=5, window=4} 却用图回放两次就会执行 8 轮，超出设定的最大轮数。回退 eager 保证 \fn{n_iter} 严格不超过 \fn{max_iter}（由单测 \texttt{test\_\allowbreak{}non\_\allowbreak{}multiple\_\allowbreak{}window\_\allowbreak{}does\_\allowbreak{}not\_\allowbreak{}overshoot\_\allowbreak{}graph\_\allowbreak{}iterations} 验证 \fn{cache} 为空且 \fn{n_iter <= 5}）。
+  \item \textbf{其余情况（\fn{stop_mode="kkt"}、FP64、非 CUDA、\fn{use_graph=False}）}：统一走 \fn{_solve_eager}，里面用自适应 PCG（\fn{pcg_single}/\fn{pcg_batch}）和原始/对偶残差判据，适合高精度 FP64 理论验证与 SVR。
+\end{itemize}
+
+\fn{graph_cache} 缓存在 \fn{SuperADMMOptimizer} 实例上（\src{admm.py:67}），跨所有外层步共享。缓存的 key 是一个 11 元组（\src{superadmm_qp.py:689-693}）：\texttt{(n, m, dtype, window, cg\_\allowbreak{}steps, device.index, alpha, sigma, rho0, rbound, compile\_\allowbreak{}pcg)}。将 \texttt{alpha, sigma, rho0, rbound} 纳入 key 是因为这些常数与初始 \fn{R} 在捕获时已固化进图；运行中若修改超参，新 key 会自动触发新图捕获，避免误用旧超参图。在正常单一数据集训练中，$n=b$ 和 $m$ 始终不变，所以\textbf{整个 10,000 步训练全程只会捕获 1 次 CUDA Graph}，显存里的 \fn{graph_cache} 也只有 1 项。
+
+\section{Chunked RFF 与 Fastfood Infra}
+\label{sec:rff-infra}
+
+\subsection{传统 RFF 在 BCD 中的三次重复投影}
+前面第 \ref{ch:background} 章已经给出 RFF 特征映射 $\psi(\xv) = \sqrt{2/M}\cos(\xv^\top W + \mathbf{b}^\top)$，其中 \fn{W} 形状 $(d, M)$，随机相位 $\mathbf{b} \sim U[0, 2\pi)$。用 $\Psimat \in \Real^{N \times M}$ 表示全体样本的特征矩阵（一行一个样本），有 $K \approx \Psimat \Psimat^\top$。
+
+代码只为两种核实现了随机频率采样（\src{kernel.py:142-144, 264-268}）：
+\begin{itemize}
+  \item RBF 核 $e^{-\gamma\|x-y\|_2^2}$：\fn{W} 的每个元素从标准正态采样后乘 $\sqrt{2\gamma}$（即频率列向量 $\omega_j \sim \mathcal{N}(0, 2\gamma I_d)$）；
+  \item Laplace 核 $e^{-\gamma\|x-y\|_1}$：\fn{W} 的元素独立从一维柯西分布 \fn{Cauchy(0, gamma)} 采样（\src{kernel.py:264-265}）。
+\end{itemize}
+其他核（Student、Matérn、ArcCos）在代码里\textbf{没有实现 RFF 采样}，调用基类 \fn{init_inexact} 会直接抛 \texttt{NotImplementedError}；\fn{ChunkedRFFBackend} 构造器也硬性要求 \texttt{isinstance(kernel, (KeRBF, KeLaplace))}，否则抛 \fn{TypeError}（\src{rff.py:23-24}）。
+
+在 DBCD 的外层一步中，我们需要三个东西：
+\begin{enumerate}
+  \item 当前块的块核矩阵 $\Kmat_{BB} \approx \Psimat_B \Psimat_B^\top$（形状 $b \times b$）；
+  \item 交叉梯度项 $\Kmat_{B,:}\alpha \approx \Psimat_B \thv_{\text{feat}}$（形状 $b \times m$），之后算 \texttt{K\_\allowbreak{}grad\_\allowbreak{}rest = cross - K\_\allowbreak{}BB @ alpha\_\allowbreak{}B}；
+  \item 块更新后刷新权重：$\thv_{\text{feat}} \leftarrow \thv_{\text{feat}} + \Psimat_B^\top \Delta\alpha_B$。
+\end{enumerate}
+
+第 \ref{ch:original} 章指出，\src{joker-paper} 把这三步分开实现，对\textbf{同一块输入 $X_B$} 做了 \textbf{3 次}稠密投影 $X_B W$ 和 3 次 $\cos$。$X_B W$ 是整个流程的计算大头：在 CIFAR-5M（$d=3072, M=100{,}000$）下，一块 $b=2048$ 的数据乘 $(3072, 16384)$ 的权重切片需要 $2 \times 2048 \times 3072 \times 16384 \approx 206.16\ \text{GFLOP}$（FP32 SGEMM 约 4.2 ms），把 $M$ 全部乘完一次投影约 $1.26\ \text{TFLOP}$。每步重复两三遍投影会把主要算力耗在冗余 GEMM 上。而且直接物化 $b \times M = 2048 \times 100{,}000$ 的 FP32 特征矩阵要 $781.25\ \text{MiB}$。
+
+\subsection{单遍 Chunked RFF：一次 m-chunk 循环同时做完四件事}
+\fn{ChunkedRFFBackend}（\src{src/kernels/rff.py}）的核心思想是把“投影维度 $M$”再切成宽度为 \fn{m_chunk}（默认 16384）的小段（沿特征列方向切分）。因为内积 $\Psimat_B \Psimat_B^\top$ 和 $\Psimat_B \thv_{\text{feat}}$ 都可以按列分块相加
+\[
+  \Psimat_B \Psimat_B^\top = \sum_{c} \Psimat_{B, c} \Psimat_{B, c}^\top,
+  \qquad
+  \Psimat_B \thv_{\text{feat}} = \sum_{c} \Psimat_{B, c}\, \thv_{\text{feat}}[c],
+\]
+因此无需物化完整的 $b \times M$ 特征矩阵：每次只在预分配缓冲里算一个 $b \times m_{\text{chunk}}$ 小块 \fn{phase}，随即在同一次遍历中完成四项计算。
+
+\begin{figure}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[font=\scriptsize, >=Stealth,
+  rffstep/.style={draw=blue!50!black, fill=blue!5, rounded corners=3pt, align=center, text width=3.7cm, minimum height=2.6cm, inner sep=4pt}]
+\node[rffstep, fill=gray!10] (in) {\textbf{输入}：GPU 上当前块 $X_B$\\形状 $(\text{rows}, d)$ FP32\\以及 \fn{weight} $(M, d)$ 切片\\和 \fn{theta} $(M, m)$ FP32};
+\node[rffstep, right=0.4cm of in] (proj) {\textbf{1. 投影 + 激活}\\\texttt{mm(x, W\_\allowbreak{}chunk.T, out=phase)}\\\fn{phase.add_(bias)}\\ \texttt{.cos\_\allowbreak{}().mul\_\allowbreak{}(sqrt(2/M))}\\输出 \fn{phase} FP32};
+\node[rffstep, right=0.4cm of proj, fill=green!5] (gram) {\textbf{2 \& 3. 缓存 + Gram}\\转 BF16 拷入\\\texttt{psi\_\allowbreak{}cache[:rows, s:e]}\\BF16 \fn{psi_mm @ psi_mm.T}\\（FP32 输出累加）\\写入 \fn{gram} $(b,b)$};
+\node[rffstep, right=0.4cm of gram, fill=orange!6] (cross) {\textbf{4. Cross 累加}\\FP32 \fn{mm(phase,}\\\fn{theta[s:e])}\\（FP32 累加）\\= $\Psimat_B \thv_{\text{feat}}$};
+\draw[->] (in) -- (proj);
+\draw[->] (proj) -- (gram);
+\draw[->] (proj.north) to[bend left=20] node[above, align=center]{同一份 \fn{phase} 复用} (cross.north);
+
+\node[rffstep, below=1.2cm of gram, text width=12.5cm, fill=purple!6, minimum height=1.8cm] (upd) {\textbf{块求解器结束后：\texttt{update\_\allowbreak{}theta(theta, delta)}} 复用 BF16 \fn{psi_cache} 免重投影：\\\texttt{theta[s:e] += mm(psi\_\allowbreak{}cache[:, s:e].T, delta\_\allowbreak{}bf16, out\_\allowbreak{}dtype=float32)}（若缓存关闭才回退用 FP32 \fn{phase.T @ delta}）};
+\draw[->] (gram.south) -- (upd.north);
+\end{tikzpicture}%
+}
+\caption{Chunked RFF 单次遍历合并四步与缓存复用更新 \fn{theta} 的流程}
+\label{fig:rff-single-pass}
+\end{figure}
+
+外层循环（\src{rff.py:105-116}）在 CIFAR 配置 $M=100{,}000, \text{m\_chunk}=16{,}384$ 下只跑 \textbf{7 次}：前 6 次宽度为 $16{,}384$，最后一次尾宽度为 $100{,}000 - 6 \times 16{,}384 = 1{,}696$。所有缓冲在构造器中一次预分配（\src{rff.py:60-77}），循环内用 \fn{mm(..., out=...)} 和原位 \fn{add_}、\fn{cos_}、\fn{mul_}、\fn{copy_} 复用同一块显存，不产生循环内分配。
+
+这一步完成后，\fn{forward_train} 返回 \fn{(gram, cross)} 两个\textbf{视图}（\fn{gram[:rows, :rows]} 和 \fn{cross[:rows]}），零额外分配返回给外层。外层拿到后：
+\begin{itemize}
+  \item \fn{gram} 就是返回给 \texttt{Joker.\_\allowbreak{}fit\_\allowbreak{}one\_\allowbreak{}block} 的稠密 FP32 \fn{K_blk}（直接传给 box-QP 求解器，所以 RFF 的 Gram 本身就是稠密 Tensor，天然满足求解器要求）；
+  \item \fn{cross} 存在 \fn{self._rff_cross} 里，\fn{InexactJoker.kgrad}（\src{joker.py:583-586}）直接返回它；随后基类统一计算 \texttt{K\_\allowbreak{}grad\_\allowbreak{}rest = kgrad - K\_\allowbreak{}blk @ alpha}（\src{joker.py:394}），得到的就是真正的块外耦合项 $\Psimat_B \thv_{\text{feat}} - \Psimat_B \Psimat_B^\top \alpha_B \approx \Kmat_{B,-B}\alpha_{-B}$。
+\end{itemize}
+
+\subsection{特征缓存如何免去 $\thv$ 更新的重投影}
+根据 $\thv_{\text{feat}} = \Psimat^\top \alpha$，且 $\alpha$ 只有第 $B$ 块发生变化，权重变化量可严格化简为
+\begin{equation}
+  \Delta\thv_{\text{feat}} = \thv_{\text{feat}}^{\text{new}} - \thv_{\text{feat}}^{\text{old}}
+  = \Psimat^\top (\alpha^{\text{new}} - \alpha)
+  = \Psimat_B^\top (\alpha_B^{\text{new}} - \alpha_B) = \Psimat_B^\top \Delta\alpha_B.
+  \label{eq:theta-increment}
+\end{equation}
+更新 $\thv_{\text{feat}}$ 只需要当前块特征 $\Psimat_B$ 与增量 $\Delta\alpha_B$。而 $\Psimat_{B,c}$ 刚在 \fn{forward_train} 中算过并用于 Gram，只要把它缓存下来，更新阶段就能省去第二次 $X_B W^\top$ 和 $\cos$。
+
+这就是 \fn{psi_cache} 的作用（\src{rff.py:141-165}）：
+\begin{itemize}
+  \item 若缓存开启，\fn{update_theta} 直接把当前块的 \fn{delta} 转成 BF16（\texttt{delta\_\allowbreak{}mm = delta.to(torch.bfloat16)}），对每个 m-chunk 计算 \texttt{update = mm(psi\_\allowbreak{}cache\_\allowbreak{}slice.T, delta\_\allowbreak{}mm, out\_\allowbreak{}dtype=torch.float32)}，即 BF16 的 $\Psimat_{B,c}^\top$ 乘 BF16 的 $\Delta\alpha_B$ 走 Tensor Core GEMM（FP32 输出），然后原位 \texttt{theta[start:end].add\_\allowbreak{}(update)} 加回 FP32 的 $\thv_{\text{feat}}$ 主状态。
+  \item 为防止跨块误用旧缓存，代码用 \fn{_cache_rows} 做一次性配对校验：\fn{forward_train} 结束时把 \fn{_cache_rows} 设为当前块的行数 \fn{rows}（若缓存关闭则设为 0）；\fn{update_theta} 只有满足 \texttt{self.cache\_\allowbreak{}enabled and self.\_\allowbreak{}cache\_\allowbreak{}rows == rows} 才走缓存路径；并且无论走哪条路径，\fn{update_theta} 最后都把 \fn{self._cache_rows} 重置为 \textbf{0}！这样一旦某一步调用了两次 \fn{update_theta}，第二次会因为 \texttt{\_\allowbreak{}cache\_\allowbreak{}rows == 0 != rows} 自动判定缓存失效，不会错拿上一块的特征来更新。
+  \item 缓存容量上限由 \texttt{--psi-cache-cap-mib}（默认 1024 MiB）控制。只按 BF16 缓存本体估算字节数：\texttt{cache\_\allowbreak{}bytes = block\_\allowbreak{}size * n\_\allowbreak{}features * 2}（\src{rff.py:49}），当 \texttt{cache\_\allowbreak{}bytes <= cache\_\allowbreak{}cap\_\allowbreak{}bytes} 时分配 $(b, M)$ 的 \fn{psi_cache}，否则 \texttt{self.psi\_\allowbreak{}cache = None} 并改为只分配一块 $(b, m_{\text{chunk}})$ 的 BF16 \fn{psi_fallback}（仅占约 $64\ \text{MiB}$）。在回退模式下，\fn{forward_train} 的 Gram 和 cross 计算完全不变（只是每块循环临时用一下 \fn{psi_fallback} 算 Gram，不留全量），而 \fn{update_theta} 传入了 \fn{x}（当前训练块），会重新调 \fn{_project_chunk} 得到 FP32 \fn{phase}，并用 \texttt{torch.\allowbreak{}mm(phase.\allowbreak{}T, delta)} 更新 $\thv$。若此时调用者未传入 \fn{x}（\fn{x is None}），则抛出 \fn{RuntimeError}。
+
+  \begin{shapebox}[CIFAR 配置下的 RFF 预分配显存明细]
+  $b=2048, M=100{,}000, \text{workspace\_rows}=\max(2048, 4096)=4096, m_{\text{chunk}}=16{,}384$ 时：
+  \begin{itemize}
+    \item \fn{weight}（$(M, d)$ FP32，转置连续存储，原 \fn{kernel.W} 释放）：$100{,}000 \times 3072 \times 4 = 1{,}228{,}800{,}000$ 字节 $\approx \mathbf{1.144\ \text{GiB}}$（最大固定显存项之一）；
+    \item \fn{psi_cache}（$(2048, 100{,}000)$ BF16）：$409{,}600{,}000$ 字节 $\approx \mathbf{390.63\ \text{MiB}}$（$< 1024\ \text{MiB}$ 上限，故缓存开启）；
+    \item \fn{phase}（$(4096, 16384)$ FP32）：$268{,}435{,}456$ 字节 $= \mathbf{256\ \text{MiB}}$；
+    \item \fn{gram} 与 \fn{gram_part}（各 $(2048, 2048)$ FP32）：各 $16\ \text{MiB}$，共 $32\ \text{MiB}$；
+    \item \fn{cross} 与 \fn{cross_part}（各 $(4096, 10)$ FP32）：各约 $160\ \text{KiB}$，可忽略不计。
+  \end{itemize}
+  缓存为 \textbf{BF16}、\fn{phase} 为 \textbf{FP32}，因此 \fn{psi_cache} 的拷贝 \texttt{psi\_\allowbreak{}mm.copy\_\allowbreak{}(phase)} 在把 FP32 特征写进 BF16 缓冲时自动完成类型转换。
+  \end{shapebox}
+\end{itemize}
+
+\subsection{安全混合精度：为什么 BF16 用在 \fn{cos} 之后，而相位投影必须谨慎用 TF32？}
+\src{joker-v2} 的 RFF 混合精度规则按数值动态范围分阶段分配精度，而非全局统一开启低精度：
+\begin{itemize}
+  \item \textbf{master 权重 $\thv_{\text{feat}}$、\fn{alpha}、\fn{gram}、\fn{cross} 累加器、\fn{phase}（投影相位与 \fn{cos} 输出缓冲）全部是 FP32}；
+  \item \textbf{只有 \fn{cos} 之后的有界特征进入 BF16}（用于 Gram 的 \fn{psi_mm @ psi_mm.T} 和缓存更新的 \texttt{psi\_\allowbreak{}cache.T @ delta\_\allowbreak{}mm}）。这里使用 BF16 的安全性来自余弦的有界性：$\cos(\cdot)$ 严格落在 $[-1, 1]$ 内，乘上缩放因子 $\sqrt{2/M}$（$M=100{,}000$ 时约 $0.00447$）后，元素绝对值集中在约 $[-0.0045, 0.0045]$ 区间。BF16 的相对舍入误差约 $2^{-8} \approx 0.39\%$ 作用在这样的小幅度有界量上，乘积累加进 FP32 的 Gram 后，总误差只有 $10^{-4}$ 量级，换来的是 Gram 和 $\thv$ 更新两段 GEMM 走 BF16 Tensor Core 加速（实测 BF16 GEMM 平均约 0.875 ms，相比 FP32 SGEMM 的 4.2 ms 量级明显更快）。
+  \item \textbf{为什么 Laplace 的相位投影（$XW$）不能默认开 TF32：}
+    直接算相位误差即可看清原因（\src{benchmarks/check_rff_accuracy.py} 与 \src{reports/cifar_rff_accuracy.json}）：在 CIFAR-5M（$d=3072$，Cauchy 分布重尾）下，投影相位 $\langle \xv, w_j \rangle + b_j$ 的最大绝对值实测达到了 \textbf{84,716.26} 弧度！
+    TF32 只有 \textbf{10 位显式尾数}（有效尾数 11 位，相对机器精度约 $2^{-11} \approx 4.88 \times 10^{-4}$）。在幅度 $8.5 \times 10^4$ 的数上，一次量化舍入造成的绝对误差可达
+    \[
+      8.5 \times 10^4 \times 2^{-11} \approx \mathbf{41\ \text{弧度}}!
+    \]
+    而 $\cos(\cdot)$ 的周期是 $2\pi \approx 6.28$ 弧度——41 弧度的绝对相位误差超过 $2\pi$ 周期的 6 倍，\fn{cos} 输出的相位已经错位多圈，余弦值与原相位失去对应关系。
+
+    对比 \texttt{cifar\_\allowbreak{}rff\_\allowbreak{}accuracy.json} 的实测结果（门槛为三项相对 L2 误差均 $< 10^{-3}$）：
+    \begin{itemize}
+      \item \textbf{严格 FP32 投影}：Gram Rel L2 = $7.79\times 10^{-5}$，Cross Rel L2 = $7.16\times 10^{-5}$，$\thv$ 更新 Rel L2 = $3.95\times 10^{-5}$，最后一个 chunk 的 \fn{cos} 输出 Rel L2 = $5.65\times 10^{-5}$——\textbf{全部通过 $<10^{-3}$}；
+      \item \textbf{TF32 投影}：Gram Rel L2 = $1.22\times 10^{-4}$（数值看似仍小，原因是随机正负误差在求和内积时部分抵消），但 Cross Rel L2 飙到 \textbf{$1.3756\times 10^{-2}$}、最后一个 chunk 的 \fn{cos} Rel L2 达 \textbf{$1.8614\times 10^{-2}$}，$\thv$ 更新 Rel L2 为 $2.04\times 10^{-4}$——\texttt{passes\_\allowbreak{}1e-3 = False}，超出 $10^{-3}$ 门槛。
+    \end{itemize}
+    因此 \fn{ChunkedRFFBackend} 的 \texttt{projection\_\allowbreak{}precision="auto"}（默认）规则是（\src{rff.py:40-48}）：只有 \texttt{isinstance(kernel, KeRBF) and allow\_\allowbreak{}tf32} 时才开启 TF32 投影；对 \fn{KeLaplace} 在 \fn{"auto"} 下自动落回严格 FP32（\texttt{self.projection\_\allowbreak{}tf32 = False}）。生产 CIFAR 复现命令更是显式传了 \texttt{--rff-projection-precision fp32} 强制关闭 TF32。每次 \texttt{forward\_\allowbreak{}train/forward/update\_\allowbreak{}theta} 内部还会用 \texttt{old\_\allowbreak{}tf32 = torch.backends.cuda.matmul.allow\_\allowbreak{}tf32} 保存现场、设成 \texttt{self.projection\_\allowbreak{}tf32}，并在 \fn{finally} 里恢复全局设置——使局部精度选择不影响同进程内其他模型的 matmul。
+\end{itemize}
+
+\subsection{Fastfood 的位置：结构化随机矩阵近似}
+\src{src/kernels/fastfood.py} 实现了另一种生成近似高斯随机特征的方法 Fastfood \cite{le2013fastfood}：用结构化随机矩阵替代稠密高斯矩阵 $W$，把投影复杂度从 $O(dM)$ 降为 $O(M \log d)$ 量级，也大幅减少随机矩阵存储。它在 \src{joker-v2} 中的定位是保留的功能选项而非性能主线：
+\begin{itemize}
+  \item 只支持 \fn{KeRBF}（在 \src{kernel.py:145-149} 构造并打印 \texttt{"Warning: Fastfood is experimental.\allowbreak{}.\allowbreak{}.\allowbreak{}"}；Laplace 调用 fastfood 直接抛 \texttt{NotImplementedError}）；
+  \item 只依赖可选第三方包 \texttt{fast\_\allowbreak{}hadamard\_\allowbreak{}transform}（\src{fastfood.py:5-8}，\src{pyproject.toml} 里并未列为硬依赖），有则在 CUDA 上调用 \texttt{hadamard\_\allowbreak{}transform(x, scale=1.0)}，没有或 CPU 上则用纯 PyTorch 蝶形变换 \fn{_fwht_torch}；
+  \item 不经过 \fn{ChunkedRFFBackend}（因为外层条件要求 \texttt{feature\_\allowbreak{}type == "rff"}，\src{joker.py:465}），所以走 \fn{InexactJoker} 的通用分支：\fn{gram} 里 \fn{self.feature(data)} 一次性生成完整 $(b, M)$ 特征并算 \fn{feat @ feat.T}，\fn{_update_beta} 里再调 \texttt{self.\allowbreak{}feature(data).\allowbreak{}T @ delta} 重算一次投影。这也是它未进入 Chunked RFF 缓存流水线的原因。
+\end{itemize}
+
+\section{Out-of-core 流式执行 Infra：57 GiB 数据如何在 3.24 GiB 显存里跑起来}
+\label{sec:ooc-infra}
+
+\subsection{自动判定：什么时候数据留在 CPU？}
+CIFAR-5M 的训练特征矩阵 $X_{\text{train}}$ 有 $4{,}001{,}792 \times 3072$ 个 FP32 元素，占 \textbf{45.797 GiB}；加上测试集 $X_{\text{test}}$ 的 $11.449\ \text{GiB}$，输入数据合计约 \textbf{57.25 GiB}，是 RTX 4090 24 GB 显存容量的两倍多。而如果把 RFF 特征矩阵 $\Psimat$（$N_{\text{train}} \times M$ FP32）也物化出来，需要 $4.0 \times 10^6 \times 10^5 \times 4 \approx 1.49\ \text{TiB}$！
+
+因此 \fn{InexactJoker} 支持 out-of-core（数据主体留在主机 CPU 内存，按需流式搬进 GPU）：\fn{incore="auto"}（默认）调用 \texttt{\_\allowbreak{}auto\_\allowbreak{}incore(x, device)}（\src{src/joker.py:24-29}）：
+\begin{lstlisting}
+if x.is_cuda or torch.device(device).type != "cuda":
+    return True
+free_bytes, _ = torch.cuda.mem_get_info(torch.device(device))
+nbytes = x.numel() * x.element_size()
+return nbytes < min(4 << 30, free_bytes // 4)
+\end{lstlisting}
+即：只有当 CPU 张量体积同时小于 \textbf{4 GiB} 和\textbf{当前空闲显存的 1/4} 时，才把它整个拷进 GPU。之所以用“当前空闲显存”而不是“总显存”，是因为模型运行还要给参数、优化器缓存、CUDA Graph 显存池留空间。CIFAR-5M 显然不满足条件，自动判为 \texttt{incore\_\allowbreak{}actual = False}（留在 CPU）；MSD、SUSY 等几百 MB 的数据自动留在 GPU。out-of-core 时标签 \fn{y}（$(N, m)$ FP32，CIFAR 下约 152.66 MiB）因为每步算损失都要用，被强制常驻 GPU（\fn{labels_incore=True}），并禁止对全量数据做 \fn{physical_shuffle}。
+
+\subsection{普通源张量配合两块小型 pinned 中转缓冲的原因}
+理解这一点需要知道 PC 上 CPU 内存的两种状态（详见附录 \ref{sec:gpu-streams}）：
+\begin{itemize}
+  \item \textbf{普通可分页内存（pageable memory）}：操作系统的常规内存页，可以被操作系统换出或移动物理页框。GPU 的 DMA 引擎（Direct Memory Access，专用硬件搬运单元，传输过程不占用 CPU 核心或 GPU SM）\textbf{不能直接对可分页内存做稳定的异步传输}：从 pageable 内存发起异步拷贝时，CUDA 驱动通常先在内部分配临时 pinned 缓冲区并同步拷入数据，再发给 GPU，异步性随之丧失。
+  \item \textbf{页锁定内存（pinned memory，锁页内存）}：通过 \fn{pin_memory=True} 申请并锁定物理页框，使虚拟地址对应的物理地址在传输期间固定不变。GPU DMA 引擎可以拿着这个固定地址直接通过 PCIe 总线高效地搬运数据，\texttt{copy\_\allowbreak{}(..., non\_\allowbreak{}blocking=True)} 才能做到真正的异步 H2D（Host-to-Device）拷贝并立即返回 CPU。
+\end{itemize}
+
+为什么不直接把 45.8 GiB 的 $X_{\text{train}}$ 整体 pin 住？\texttt{AsyncBlockPrefetcher} 在构造器第 75--76 行明确禁止：
+\begin{lstlisting}
+if x.is_pinned():
+    raise ValueError("Pin only block staging buffers, not the full source tensor")
+\end{lstlisting}
+原因有三：
+\begin{enumerate}
+  \item \textbf{操作系统内存压力}：pin 45.8 GiB 会锁定几十 GiB 物理 RAM 使其不可被 OS 换出（数据准备阶段峰值 RSS 已达 60.76 GiB），会造成持续的内存压力；
+  \item \textbf{分配极慢}：向 OS 申请并逐页锁定几十 GiB 物理页框本身耗时很长；
+  \item \textbf{完全没必要}：因为每一步训练只用到一块 $b \times d = 2048 \times 3072$ 的小数据（FP32 仅 \textbf{24 MiB}）！只需要两块 24 MiB 的 pinned 中转槽位（合计 48 MiB 锁页内存），让 CPU 把要用的那块从普通大源张量里拷进 pinned 槽位，GPU DMA 再从 pinned 槽位异步搬进显存即可。后台 CPU 线程做那 24 MiB 拷贝只要约 1–2 ms，而 GPU 每步计算要 52 ms 左右——CPU staging 带宽足以跑在 GPU 消费速度之前。
+\end{enumerate}
+
+\subsection{三主体、双缓冲与三类事件如何精确咬合？}
+\label{sec:prefetch-events}
+\src{src/data/prefetch.py} 的 \texttt{AsyncBlockPrefetcher} 是整个 out-of-core 系统的核心。它由三个并发执行的主体组成：
+\begin{enumerate}
+  \item \textbf{后台 staging 线程}（名为 \texttt{joker-block-staging} 的 Python daemon 线程，只在 async 模式创建）：从任务队列 \fn{_tasks} 里取出请求，把数据从普通 CPU 张量 \fn{self.x} 拷到 \texttt{self.host[slot, :size]}（连续区间用 \texttt{out.copy\_\allowbreak{}(self.x.narrow(...))}，任意下标用 \fn{torch.index_select}）。\textbf{这个 worker 线程从不调用任何 CUDA API}（不碰 stream、不碰 event、不碰 GPU 张量），唯一跨线程通信工具是线程安全的 \fn{queue.SimpleQueue}。这样彻底避开了多线程操作 CUDA context 引发的复杂同步问题，而且主线程往队列里塞任务后立刻返回继续发射 GPU kernel，从不阻塞在 CPU memcpy 上。如果拷贝出错，worker 把异常对象存到 \fn{handle.error}，依然会设置 \texttt{handle.staged = True} 并通知结果队列，保证主线程不会死等；主线程在 \fn{_await_staging} 里检查到 \fn{handle.error} 后抛出 \fn{RuntimeError}（保留原异常为 cause）。
+  \item \textbf{\fn{copy_stream}}（独立 CUDA stream）：负责把 pinned \fn{host[slot]} 异步拷进 GPU 缓冲 \fn{gpu[slot]}（\fn{non_blocking=True}）。因为是独立 stream 且用 pinned 源内存，GPU 的 DMA 硬件可以在后台默默搬运数据，\textbf{完全不占用 SM}，因此可以和 \fn{compute_stream} 上的矩阵乘、求解器 kernel 真正同时运行。
+  \item \textbf{\fn{compute_stream}}（主计算流，即当前默认流）：运行所有模型前向、Triton kernel、PCG 和求解器计算。
+\end{enumerate}
+
+分配的双缓冲槽位结构非常简单（\src{prefetch.py:86-95}）：
+\[
+  \fn{host}:\ \text{形状 } (2, b, d) \text{ 的 pinned CPU 张量};\qquad
+  \fn{gpu}:\ \text{形状 } (2, b, d) \text{ 的 GPU 显存张量}.
+\]
+初始空闲槽列表 \texttt{\_\allowbreak{}free\_\allowbreak{}slots = [0, 1]}。为防止读写冲突，代码用三组状态与事件分别保护 pinned 主机槽位和 GPU 槽位的生命周期：
+
+\begin{enumerate}
+  \item \textbf{事件 \fn{h2d_done}（每个 \fn{_Handle} 自带）——保护“\fn{host} 槽位可以重写了”和“\fn{gpu} 数据可以读了”}：
+    \begin{itemize}
+      \item 每当在 \fn{copy_stream} 上发出一次 \fn{host} $\to$ \fn{gpu} 拷贝后，立刻在 \fn{copy_stream} 上 record 一个 event 存进 \fn{handle.h2d_done}，并记入字典 \texttt{\_\allowbreak{}copy\_\allowbreak{}pending[slot] = handle.h2d\_\allowbreak{}done}（\src{prefetch.py:208-211}）。
+      \item \textbf{对计算端（消费者）}：\fn{acquire(handle)} 时执行 \texttt{self.compute\_\allowbreak{}stream.wait\_\allowbreak{}event(handle.h2d\_\allowbreak{}done)}（\src{prefetch.py:238}）。它在 \fn{compute_stream} 中插入一条 GPU 硬件等待指令，使后续 kernel 等到本次 H2D 完成后再执行。\fn{wait_event} 不阻塞 CPU 主线程，CPU 插入标记后继续发射后续 kernel，流上的对齐由 GPU 完成。
+      \item \textbf{对主机 staging（生产者复用 \fn{host} 槽位）}：当需要分配槽位给新的 \fn{submit} 请求、而 \fn{_free_slots} 为空时，调 \texttt{\_\allowbreak{}reclaim(block=True)}（\src{prefetch.py:130-141, 156-158}）：它遍历 \fn{_copy_pending}，只有某个槽位的 \fn{h2d_done} event 已完成（非阻塞用 \fn{event.query()} 检查，阻塞时调用 \texttt{event.synchronize()}）才把这个 slot 放回 \fn{_free_slots}。因为 \fn{h2d_done} 表示 \textbf{\fn{host[slot]} 的数据已经全部读完并搬进 GPU 了}，所以 CPU worker 此时往 \fn{host[slot]} 写入新块绝不会破坏正在传输的旧数据！
+    \end{itemize}
+    这里的关键区分是：\textbf{回收 \fn{host} 槽位只需等 \fn{h2d_done}，无需等 GPU 完成计算}。数据一旦从 \fn{host[slot]} 搬进 \fn{gpu[slot]}，\fn{host[slot]} 即可写入下一块，与 GPU 何时消费 \fn{gpu[slot]} 无关。
+  \item \textbf{事件 \texttt{\_\allowbreak{}slot\_\allowbreak{}compute\_\allowbreak{}done[slot]}（复用同一个 \fn{gpu} 槽位前检查）——保护“\fn{gpu} 槽位旧数据还没被计算读完”}：
+    反过来，\fn{gpu[slot]} 里的旧数据虽然已经从 \fn{host} 搬进来了，但若计算 kernel 尚未读完旧数据而 \fn{copy_stream} 已向 \fn{gpu[slot]} 写入下一块，正在执行的 kernel 就会读到新旧混杂的数据。
+    为此，调用方用完一批数据后必须调用 \fn{release(batch)}（\src{prefetch.py:248-255}）：在 \fn{compute_stream} 上 record 一个普通的 CUDA event（不带 timing），存到 \texttt{handle.compute\_\allowbreak{}done} 和 \texttt{\_\allowbreak{}slot\_\allowbreak{}compute\_\allowbreak{}done[slot]}。这个 event 代表的位置是“\fn{compute_stream} 上已经提交的所有读这块 buffer 的 kernel 都已完成之后”。下一次对同一个 \fn{slot} 调 \fn{activate} 时（\src{prefetch.py:200-203}），代码执行
+    \begin{lstlisting}
+compute_done = self._slot_compute_done[slot]
+if compute_done is not None:
+    self.copy_stream.wait_event(compute_done)
+\end{lstlisting}
+    在 \fn{copy_stream} 里插入一个等待指令：\textbf{新 H2D 的 DMA 传输会等到 \fn{compute_stream} 上上一轮对该槽位的计算全部完成后才真正开始写 \fn{gpu[slot]}}——同样在 GPU 侧通过硬件事件同步，CPU 主线程不阻塞。
+  \item \textbf{\fn{_slot_active[slot]} 状态断言（防 API 误用）}：在 \fn{activate} 时把 \fn{_slot_active[slot]} 设为当前 \fn{handle}，在 \fn{release} 时清回 \fn{None}。如果在旧 handle 还没 \fn{release} 的情况下又对同一 slot 调 \fn{activate}，会立刻抛出 \fn{RuntimeError}（\src{prefetch.py:197-198}），在调用现场立即报错。\fn{acquire} 里还有一道保护：\texttt{if handle.compute\_\allowbreak{}done is not None: raise RuntimeError("Cannot reacquire a released block")}，防止同一个 handle 被重复消费。
+\end{enumerate}
+
+\begin{figure}[htbp]
+\centering
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[font=\footnotesize, >=Stealth,
+  boxw/.style={draw=gray!60, fill=gray!20, minimum height=0.8cm, align=center, inner sep=3pt},
+  boxo/.style={draw=orange!70, fill=orange!25, minimum height=0.8cm, align=center, inner sep=3pt},
+  boxb/.style={draw=blue!60, fill=blue!22, minimum height=0.8cm, align=center, inner sep=3pt}]
+\foreach \yc in {3.3, 1.2, -0.9} {
+  \draw[fill=gray!4, draw=gray!25] (2.3, \yc-0.72) rectangle (15.6, \yc+0.72);
+}
+\node[anchor=west, font=\small\bfseries, align=left] at (0, 3.3) {CPU worker\\staging 线程};
+\node[anchor=west, font=\small\bfseries, align=left] at (0, 1.2) {\fn{copy_stream}\\DMA 传输};
+\node[anchor=west, font=\small\bfseries, align=left] at (0, -0.9) {\fn{compute_stream}\\模型与求解计算};
+
+\node[boxw, text width=2.2cm] at (3.6, 3.3) {块 $k$ 拷入 host[0]};
+\node[boxw, text width=2.2cm] at (6.6, 3.3) {块 $k{+}1$ 拷入 host[1]};
+\node[boxw, text width=2.2cm] at (10.6, 3.3) {块 $k{+}2$ 拷入 host[0]};
+
+\node[boxo, text width=2.2cm] at (3.6, 1.2) {H2D 块 $k$ 到 gpu[0]};
+\node[boxo, text width=2.2cm] at (6.6, 1.2) {H2D 块 $k{+}1$ 到 gpu[1]};
+\node[boxo, text width=2.2cm] at (10.6, 1.2) {H2D 块 $k{+}2$ 到 gpu[0]};
+
+\node[boxb, text width=5.4cm] at (8.1, -0.9) {计算块 $k$（Gram/cross + DW-ADMM + $\thv$ 更新）};
+\node[boxb, text width=3.5cm] at (13.3, -0.9) {计算块 $k{+}1$};
+
+\draw[->, thick, blue!60!black] (3.6, 2.9) -- (3.6, 1.6) node[midway, left, font=\scriptsize]{staged};
+\draw[->, thick, blue!60!black] (6.6, 2.9) -- (6.6, 1.6);
+\draw[->, thick, blue!60!black] (10.6, 2.9) -- (10.6, 1.6);
+
+\draw[->, thick, orange!80!black] (4.85, 0.8) -- (5.1, -0.5);
+\node[anchor=east, fill=white, inner sep=1pt, font=\scriptsize] at (4.6, 0.15) {\fn{h2d_done}};
+
+\draw[->, thick, purple!75!black] (10.4, -0.5) -- (10.4, 0.8);
+\node[anchor=west, fill=white, inner sep=1pt, font=\scriptsize] at (10.55, 0.15) {\fn{compute_done}};
+
+\node[anchor=west] at (2.3, -2.25) {重叠：算块 $k$ 的同时在搬块 $k{+}1$，CPU 同时准备块 $k{+}2$；三条通道并发推进};
+\node[anchor=west] at (2.3, -2.75) {安全：gpu[0] 新写入前由 \fn{copy_stream} 等 \fn{compute_done}；host[0] 复用只需等 \fn{h2d_done}};
+\end{tikzpicture}%
+}
+\caption{Out-of-core 双缓冲在三条执行通道上的重叠时序与事件依赖}
+\label{fig:prefetch-timeline}
+\end{figure}
+
+\subsection{预取队列节奏与随机块序列的确定性}
+在 \texttt{InexactJoker.\_\allowbreak{}next\_\allowbreak{}opt\_\allowbreak{}block}（\src{src/joker.py:553-566}）中，训练时的预取节奏由一个长度保持在 2 的 \fn{deque}（双端队列）\fn{_prefetch_queue} 管理：
+
+\begin{lstlisting}
+while len(self._prefetch_queue) < 2:
+    self._prefetch_queue.append(
+        self._train_prefetcher.submit(self._sample_block(blk_strategy)))
+handle = self._prefetch_queue.popleft()          # 取最早提交的块作为当前要算的块
+batch = self._train_prefetcher.acquire(handle)    # 确保已 H2D 并挂好 GPU 等待事件
+self._prefetch_queue.append(                     # 立刻按原 RNG 再抽一个新块补进队尾
+    self._train_prefetcher.submit(self._sample_block(blk_strategy)))
+self._train_prefetcher.activate(self._prefetch_queue[0])  # 提前发射下一个块的 H2D
+return batch
+\end{lstlisting}
+
+逐步追踪它在前几步干了什么（假设 FIFO 先进先出）：
+\begin{itemize}
+  \item 第 1 步：队列空，抽随机块 $B_0$ 提交（占 slot 0）、抽随机块 $B_1$ 提交（占 slot 1），队列变 $[h_0, h_1]$；弹出 $h_0$ 做 \fn{acquire}（内部触发 \fn{activate(h_0)} 发 H2D 块 0），再抽随机块 $B_2$ 提交——此时 \fn{submit} 内发现 \fn{_free_slots} 已空，调 \fn{_reclaim} 等 slot 0 的 H2D 完成（通常还没完成，所以会阻塞等 H2D，这是流水线刚启动的首次填充），把块 $B_2$ 的 staging 任务派给 slot 0；然后 \fn{activate} 队首（此时是 $h_1$，发块 $B_1$ 的 H2D 到 slot 1）。返回给外层计算的是 $B_0$。
+  \item 第 2 步：队列剩 $[h_1, h_2]$，\fn{len < 2} 不成立；弹出 $h_1$ 做 \fn{acquire}（把块 $B_1$ 的 H2D 完成事件挂到 compute stream），再抽 $B_3$ 提交到队尾（凑成 2 个在途），并提前 \fn{activate} 新的队首 $h_2$（块 $B_2$ 的 H2D）。返回计算 $B_1$。
+\end{itemize}
+于是形成稳定重叠：\textbf{第 $k$ 步在 GPU 上计算 $B_k$ 时，$B_{k+1}$ 的 H2D 已提前发射，$B_{k+2}$ 正在排队或 staging}。当前返回的 \fn{batch} 在本步计算期间也不会被覆盖：它在 \fn{_fit_one_block} 末尾（\src{joker.py:428}）经 \fn{_release_opt_block(batch)} 调用 \fn{release} 后才释放槽位，而 \fn{_next_opt_block} 中提前激活的是队列头部尚未消费的下一个 \fn{handle}，占用另一个槽位。即便后续请求复用刚释放的槽位，\fn{activate} 也会让 \fn{copy_stream} 先等待该槽位的 \fn{compute_done} 事件；固定双槽位下的 \fn{_slot_active} 断言还会拦截同槽未释放的重入。
+
+可复现性来自随机数调用顺序的保持：\fn{_sample_block} 在每次 \fn{submit} 时按固定先后顺序调用，\fn{random.choices} 只依赖 Python 全局 \fn{random} 状态，预取只是\textbf{提前调用了同一个 RNG}，调用次数与次序和同步版逐个调用完全一致。因此抽到的块序列在 in-core、out-of-core sync、out-of-core async 三种模式下相同。单测 \texttt{test\_\allowbreak{}out\_\allowbreak{}of\_\allowbreak{}core\_\allowbreak{}fit\_\allowbreak{}matches\_\allowbreak{}incore} 验证训练 5 步后两者的 \fn{alpha}、\fn{beta}（$\thv$）、\fn{predict} 与 \fn{eval_primal_dual} 达到 \fn{rtol=0, atol=0} 的逐位一致。worker 完成 staging 的先后次序也不影响结果，因为源下标在 \fn{submit} 创建 \texttt{BlockRequest(start, size)} 时已固定。
+
+\subsection{\fn{sync} 模式的串行链条与实测开销}
+作为对照，\texttt{AsyncBlockPrefetcher} 保留了 \texttt{prefetch\_\allowbreak{}mode="sync"}：不启动后台线程，\fn{copy_stream} 直接指向 \fn{compute_stream}（同一条流）。它的每一步在代码里是这样串行执行的（\src{prefetch.py:163-169, 213-223}）：
+\begin{enumerate}
+  \item \fn{submit} 时\textbf{主线程同步}执行 \fn{out.copy_(...)}（CPU memcpy 占住主线程）；
+  \item \fn{activate} 时若有旧的 \fn{compute_done}，直接调 \texttt{compute\_\allowbreak{}done.synchronize()}（\textbf{CPU 阻塞}直到上一个使用该槽位的 GPU 计算全部做完）；
+  \item 在同一 \fn{compute_stream} 上执行 \texttt{copy\_\allowbreak{}(..., non\_\allowbreak{}blocking=False)} 拷数据，随后立刻调用 \texttt{self.compute\_\allowbreak{}stream.synchronize()}（又一次 CPU 全流阻塞等待，把 GPU 流水线彻底排空），接着立刻把槽位放回 \fn{_free_slots}。
+\end{enumerate}
+sync 模式因此形成严格的串行链：CPU 拷入 pinned $\to$ 等旧 GPU 计算完成 $\to$ H2D 拷贝并排空整条流 $\to$ 开始计算当前块。传输与计算零重叠，并额外承担两次全流同步。
+
+实测 25 步稳态对照（\src{reports/cifar_rff_profile.json} 与 \src{reports/CIFAR5M_REPORT.md:50-59}）：
+\begin{itemize}
+  \item \textbf{sync 模式}：每步墙钟 \textbf{58.064248 ms}，暴露的 \fn{h2d_wait}（在 sync 下等于串行 H2D 拷贝本身的时长）为 \textbf{3.455 ms/step}（占墙钟 \textbf{5.9504\%}）；
+  \item \textbf{async 模式}：每步墙钟 \textbf{52.788182 ms}，compute stream 实际暴露在 H2D 上的等待只有 \textbf{0.010199 ms/step}（占墙钟 \textbf{0.01932\%}），后台实际的 H2D DMA 拷贝本身平均仍需 \textbf{3.8078 ms}（约 24 MiB / 3.81 ms $\approx$ 6.6 GB/s 有效 PCIe 带宽），但这 3.8 ms 几乎\textbf{全部被并发计算掩盖}。\texttt{cpu\_\allowbreak{}staging\_\allowbreak{}stall\_\allowbreak{}s}（CPU 主线程等后台 staging 的时间）在两种模式下都是 \textbf{0.0 s}，证明后台 worker 拷贝跟得上。
+\end{itemize}
+同进程对比速度提升约 $(58.064 - 52.788)/58.064 \approx 9.1\%$。省下的不只是表面那 3.46 ms 拷贝时长，还有 sync 模式每步两次全流 \fn{synchronize} 带来的流水线排空和 CPU 主线程同步拷贝停顿。
+
+\subsection{流式预测、验证与目标评估}
+若预测与目标评估仍把全量数据一次性搬入 GPU，训练阶段省下的显存会在评估时被重新占满。\fn{InexactJoker} 因此重写了整条评估链路（\src{src/joker.py:498-530, 612-622}）：
+
+\begin{enumerate}
+  \item \fn{predict(x, y=None)} 按 \fn{self.eval_blksz}（默认 4096）把输入包成 \texttt{data\_\allowbreak{}to\_\allowbreak{}blocks(x, y, eval\_\allowbreak{}blksz, "normal")}。若 \fn{y} 没传，创建一个形状 $(N_{\text{eval}}, 0)$ 的\textbf{零列空张量}当占位符，不占内存（\src{joker.py:504}）。注意 \texttt{InexactJoker.predict} 不强制把输入 \fn{x} 拷到 GPU（不像基类 \fn{Joker.predict} 第一行就 \texttt{x = x.to(self.device)}）——这保证了 CPU 上的 11.45 GiB \fn{X_test} 原封不动留在 CPU。
+  \item 核心生成器 \texttt{\_\allowbreak{}prediction\_\allowbreak{}batches(data\_\allowbreak{}blk)}：检查底层数据存储 \fn{data_store} 是否在 CPU 且模型在 CUDA。若是，就临时创建一个 \texttt{AsyncBlockPrefetcher} 上下文管理器（退出 \fn{with} 时自动 \fn{close()}：给 worker 发停止哨兵、\fn{join()} 等线程退出、同步两条 stream），用 \texttt{prefetcher.iter\_\allowbreak{}batches(data\_\allowbreak{}blk)} 边异步搬运边调用 \texttt{self.\_\allowbreak{}eval\_\allowbreak{}fcn(batch.data)} 算当前块预测。
+  \item \fn{_eval_fcn} 调用 \texttt{rff\_\allowbreak{}backend.forward(x, self.beta)}：只沿 m-chunk 循环计算 \fn{phase} 并做 \texttt{mm(phase, theta\_\allowbreak{}chunk)} 累加进 \fn{cross}——\textbf{不物化完整 $(4096, M)$ 特征矩阵}，\fn{phase} 工作缓冲行数只需不超过 \texttt{workspace\_\allowbreak{}rows = max(opt\_\allowbreak{}blksz, eval\_\allowbreak{}blksz)}（即 $\max(2048, 4096) = 4096$，正好覆盖 \fn{eval_blksz=4096}）。
+  \item 预测结果逐块写进预分配在 GPU 上的输出张量 \fn{prediction}（形状 $(N_{\text{test}}, m)$，CIFAR 下 $1{,}000{,}448 \times 10 \times 4 \approx 38.15\ \text{MiB}$，很小，预测结果整体驻留 GPU 占用很小）。
+  \item 训练中周期性验证 \texttt{\_\allowbreak{}make\_\allowbreak{}validation\_\allowbreak{}blocks}（\src{joker.py:498-499}）覆写基类版本，\textbf{不把} \fn{val_x, val_y} 搬到 GPU，而是原样按 \fn{eval_blksz} 分包——因此 out-of-core 训练中途传 CPU 验证集验证时，走的同样是上面的流式预取路径（有专门单测 \texttt{test\_\allowbreak{}out\_\allowbreak{}of\_\allowbreak{}core\_\allowbreak{}validation\_\allowbreak{}uses\_\allowbreak{}streaming\_\allowbreak{}blocks} 验证 \fn{data_store} 留在 CPU）。
+  \item \texttt{InexactJoker.eval\_\allowbreak{}primal\_\allowbreak{}dual()} 遍历训练集 \fn{self.x} 按 \fn{eval_blksz} 分成的块，同样复用 \texttt{\_\allowbreak{}prediction\_\allowbreak{}batches} 流式算出每块 \fn{prediction} 并累加 \texttt{primal\_\allowbreak{}obj(prediction, label)}；对偶项 \texttt{criterion(self.\allowbreak{}alpha[sl], label).\allowbreak{}sum()} 直接用已在 GPU 上的 \fn{alpha} 和 \fn{y} 切片算；正则项直接用显存里的 \texttt{0.\allowbreak{}5 * self.\allowbreak{}beta.\allowbreak{}square().\allowbreak{}sum()}（即 $\frac12 \norm{\thv_{\text{feat}}}_F^2$）。整个过程不需要扫出全量核矩阵，也不需要把正则项按数据块重算。
+\end{enumerate}
+
+\begin{shapebox}[为什么 3.24 GiB 保留显存就能装下整套训练？显存逐项对账]
+根据上面各组件尺寸逐项相加（对应 CIFAR-5M $b=2048, d=3072, M=10^5, m=10$ 正式配置）：
+\begin{table}[H]
+\centering
+\small
+\begin{tabularx}{\linewidth}{YY}
+\toprule
+常驻 GPU 张量项 & 字节数 / 折算大小 \\
+\midrule
+RFF 投影权重 \fn{weight}：$(100000, 3072)$ FP32 & $1{,}228{,}800{,}000$ B $\approx 1171.88$ MiB（1.144 GiB） \\
+对偶与标签：\fn{alpha}、\fn{avg_alpha}、\fn{y} 各 $(4.0018\text{M}, 10)$ FP32（各 152.66 MiB） & $480{,}215{,}040 \times 3 \approx 1{,}374{,}795{,}520$ B $\approx 458.1$ MiB \\
+BF16 特征缓存 \fn{psi_cache}：$(2048, 100000)$ BF16 & $409{,}600{,}000$ B $\approx 390.63$ MiB \\
+FP32 工作缓冲 \fn{phase}：$(4096, 16384)$ FP32 & $268{,}435{,}456$ B $= 256$ MiB \\
+\fn{gram} 与 \fn{gram_part}（各 16 MiB）+ \fn{cross}/\fn{cross_part}（各 0.16 MiB） & 约 $34\ \text{MiB}$ \\
+预取器 GPU 双缓冲 \fn{gpu}：2 块 $(2048, 3072)$ FP32（每块 24 MiB） & $50{,}331{,}648$ B $= 48$ MiB \\
+求解器静态缓冲、CUDA Graph 私有显存池、最终预测输出（38 MiB）及 allocator 余量 & 若干百 MiB \\
+\midrule
+\textbf{实测峰值}（正式 15,000 步验收） & \textbf{peak allocated 3.085 GiB / peak reserved 3.238 GiB}（$3{,}477{,}078{,}016$ B）\\
+\bottomrule
+\end{tabularx}
+\end{table}
+表中前 6 项核心常驻张量加起来约 $2.40\ \text{GiB}$，剩下的差额正好由 DW-ADMM 求解器的 $K, X, Z$ 等工作矩阵（单块 $2048 \times 2048$ FP32 即 $16\ \text{MiB}$，多块加图捕获池可达几百 MiB）和输出张量填满，账面吻合。而它支撑的是约 \textbf{57.25 GiB} 的 CPU 原始输入和理论 $1.49\ \text{TiB}$ 的特征矩阵。
+\end{shapebox}
+
+那流式评估的时间花在哪里？实测单次全测试集预测耗时 \textbf{16.87 s}（\texttt{prediction\_\allowbreak{}s = 16.8659}），单次全训练集 primal/dual 耗时 \textbf{67.66 s}（\texttt{primal\_\allowbreak{}dual\_\allowbreak{}s = 67.6643}）。训练集数据量（45.8 GiB）恰好是测试集（11.45 GiB）的约 4 倍，两者耗时比 $67.66 / 16.87 = 4.01$ 恰为约 4 倍。如果瓶颈是 PCIe H2D 传输，H2D 只占每块时间的很小一部分（H2D 每块 3.8 ms 还能重叠），而评估每块要花约 $67.66\ \text{s} / (4{,}001{,}792/4096) \approx 69\ \text{ms}$ 来重算 100,000 维 RFF 特征并乘 $\thv$——因此全量流式评估的瓶颈是 \textbf{GPU 上的 RFF 重投影计算}，而不是数据搬运。
+
+\section{外层循环如何与这些 Infra 拼装在一起}
+\label{sec:outer-infra}
+
+\subsection{热路径同步的移除与 NVTX 观测标签}
+\src{joker-v2} 的 \fn{_fit_one_block}（\src{src/joker.py:378-426}）默认把 \texttt{timers = getattr(self, "\_\allowbreak{}component\_\allowbreak{}timers", None)} 读为 \fn{None}：只有像 \src{benchmarks/profile_outer.py} 或 \src{profile_rff.py} 这样\textbf{显式给 \texttt{model.\_\allowbreak{}component\_\allowbreak{}timers} 赋了字典}时，才会创建 CUDA event 做分段计时。正常训练跑 \fn{experiments.py} 时 \fn{_component_timers} 根本不存在，所以\fn{fit} 过程中一次分段计时同步都没有！每段外面只包了一层 \texttt{with torch.profiler.record\_\allowbreak{}function("..."):}——它只插入一个供 Nsight Systems 或 PyTorch profiler 读取的 NVTX 字符串区间标记，未挂接 profiler 时开销极小，且不触发 CPU--GPU 同步。
+
+整个 \fn{fit} 中仅有的同步点是：
+\begin{itemize}
+  \item 每隔 \fn{verbose_freq}（CLI 默认 5000；\fn{fit} 函数签名默认 500）步打日志时调用一次 \fn{self._sync()} 排空队列再记录 wall time，并统计 \fn{amax/bmax/finite} 等（\fn{.max().item()} 只在这些少数 checkpoint 发生）；
+  \item 内层 DW-ADMM 每个 window（4 个 ADMM sweep）结束检查 \fn{eps_cert} 时的那一次 1-byte D2H 同步（前面已分析，平均每外层步约 1.88 次）。
+\end{itemize}
+\fn{fit} 中也没有基于验证集指标的早停逻辑：即使传入 \fn{val_x, val_y} 并周期性计算验证误差，结果只写入 \fn{self.fit_history}，循环仍固定执行到 \fn{max_iter}。README 里各配置的 10,000 或 15,000 步都是固定跑满的。
+
+\subsection{NVTX 标签与物理计算的对应关系}
+外层用四个 NVTX 标签（\src{joker.py:383, 393, 403, 421}）划分阶段，但标签名不等于其中包含的物理 kernel。表 \ref{tab:nvt-labels} 列出它们在 Flash 精确核与 Chunked RFF 下的实际内容：
+
+\begin{table}[htbp]
+\centering
+\caption{四个 profiler 标签在 Flash 后端和 RFF 后端下各自实际包含的计算}
+\label{tab:nvt-labels}
+\small
+\begin{tabularx}{\linewidth}{L{3.3cm}L{4.2cm}Y}
+\toprule
+NVTX 标签 & 在 Flash 精确核下 & 在 \fn{InexactJoker}（Chunked RFF）下 \\
+\midrule
+\fn{1_BACKEND_K_BB} & 调 \fn{dense_block} 计算严格 FP32 的 $b \times b$ 核矩阵（约 $0.12\ \text{ms}$/步） & 调 \texttt{rff\_\allowbreak{}backend.forward\_\allowbreak{}train}：\textbf{全部的 RFF 投影、m-chunk 循环、Gram 和 cross 都在这里面算完了}（CIFAR 下约 $40.3\ \text{ms}$，占每步总时长的 $77\%$ 以上！） \\
+\texttt{2\_\allowbreak{}BACKEND\_\allowbreak{}CROSS\_\allowbreak{}TERM} & 只是 \fn{beta.narrow} 减去 \fn{K_blk @ alpha}（小 GEMM + 向量减，均值约 $0.026\ \text{ms}$/步），\textbf{不含任何 Triton kernel} & 只是 \texttt{self.\_\allowbreak{}rff\_\allowbreak{}cross - K\_\allowbreak{}blk @ alpha}（cross 早已在标签 1 里算好，这里只剩小 GEMM，约 $0.019\ \text{ms}$/步！） \\
+\fn{3_DWADMM_TOTAL} & 内层求解器（含 Graph 回放与图外证书检查，MSD Huber 占大头，约 $5.06\ \text{ms}$/标签 GPU 时间） & 内层 $m=10$ 的 DW-ADMM（CIFAR 下约 $8.42\ \text{ms}$） \\
+\texttt{4\_\allowbreak{}BACKEND\_\allowbreak{}STATE\_\allowbreak{}UPDATE} & 包含 \fn{delta = new - old} 和 \textbf{Triton \fn{block_update}}（扫描全量 $N$ 行更新 $\beta$，Flash 下唯一每步一次的全量 Triton kernel，约 $1.64\ \text{ms}$ 标签时间） & 复用缓存更新 $\thv$（\fn{update_theta} 的 BF16 GEMM 与 $\thv$ 原地加，约 $1.30\ \text{ms}$） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+因此，当 RFF profile 显示 \fn{1_BACKEND_K_BB} 占 $77\%$、\texttt{2\_BACKEND\_CROSS\_TERM} 只占 $0.04\%$ 时，正确的解读是 cross 与 Gram 被\textbf{放在同一个 m-chunk 循环里共享投影}，而 Python 把整个 \fn{forward_train} 调用写在 \fn{gram()} 内，profiler 便把两部分耗时一并计入标签 1。cross 本身并不廉价，只是和 Gram 共用了一次投影。
+
+\section{机制总览：从瓶颈到代码与证据}
+\label{sec:infra-summary}
+表 \ref{tab:infra-evidence-map} 把本章的机制链与后续源码章节、验证数据连接起来。第 \ref{ch:joker-core}--\ref{ch:task-cli} 章按模块给出实现细节，第 \ref{ch:testing} 章集中核对表右列的精度与性能证据。
+
+\begin{table}[htbp]
+\centering
+\caption{Infra 机制与源码实现、实测证据的对照}
+\label{tab:infra-evidence-map}
+\small
+\begin{tabularx}{\linewidth}{L{2.5cm}L{4.3cm}L{2.6cm}Y}
+\toprule
+结构性瓶颈 & 消除机制 & 源码实现 & 验证证据 \\
+\midrule
+每步重算 $K_{B,:}\alpha$，全量交叉扫描昂贵 & 常驻 $(N,m)$ 缓存 $\beta=\Kmat\alpha$，交叉常数项降为 $\beta_B - \Kmat_{BB}\alpha_B$；增量刷新移到更新侧的 $K_{:,B}\Delta\alpha_B$ & 第 \ref{ch:joker-core}、\ref{ch:triton-flash} 章 & nsys 25 步恰好 25 次 Triton matvec（均值 1.3004 ms，均为 \fn{block_update}，见表 \ref{tab:msd-profile-comp}） \\
+交叉矩阵物化与 $\fn{split}=1$ 并行度不足 & Triton 片上融合核值与加权归约；沿列维 Split-N 使 cross 方向 CTA 达 512；确定性 \fn{partial} 归约 & 第 \ref{ch:triton-flash} 章（\src{triton\_dot.py}、\src{flash.py}） & 表 \ref{tab:split-ablation} 与表 \ref{tab:kernel-bench-results}：5.79 ms（\fn{split=4}）降至 1.66 ms（\fn{split=16}），较 KeOps 快约两个数量级 \\
+内层 QP 预条件失真、小算子发射与同步过多 & 稠密 \fn{K} 接口修正 $\diag(K)$；二次损失 \fn{n_sqp=1} 与 Cholesky 分流；固定步 Jacobi-PCG 经 \fn{torch.compile} 融合并录进 CUDA Graph；\fn{eps_cert} 窗口停机 & 第 \ref{ch:optimizer} 章（\src{admm.py}、\src{superadmm\_qp.py}） & 表 \ref{tab:dwadmm-decomp}：41.41 ms $\to$ 4.39 ms（Graph）$\to$ 2.50 ms（compile+Graph），实测相对误差 $3.29\times10^{-7}$ \\
+RFF 每块 3 次投影与大相位精度损失 & 单遍 m-chunk 循环同算 Gram/cross 并缓存 BF16 $\Psimat_B$ 供 \fn{update_theta} 复用；相位用 FP32、余弦后有界特征用 BF16 & 第 \ref{ch:rff-fastfood} 章（\src{rff.py}）与第 \ref{ch:joker-core} 章（\fn{InexactJoker}） & 严格 FP32 相位下 Cross Rel L2 为 $7.16\times10^{-5}$，TF32 相位升至 $1.38\times10^{-2}$；SUSY 与 CIFAR 精度见 \ref{sec:results-cifar} 节 \\
+57.25 GiB 数据超出 24 GB 显存、H2D 阻塞计算 & 普通源张量配两块 pinned 与两块 GPU 槽位；staging 线程只拷 CPU 内存；\fn{h2d_done} 与 \fn{compute_done} 事件保护双流重叠 & 第 \ref{ch:data-prefetch} 章（\src{prefetch.py}） & 表 \ref{tab:prefetch-sync-async}：暴露 H2D 等待从 3.455 ms/step 降至 0.0102 ms/step，峰值保留显存 3.238 GiB \\
+热路径 Python 同步与观测插桩 & 默认关闭分段 event 计时，仅保留无同步 NVTX 区间；训练无验证早停 & 第 \ref{ch:joker-core} 章（\fn{_fit_one_block}） & 表 \ref{tab:msd-profile-comp}：25 步仅 47 次窗口级 \fn{cudaStreamSynchronize}（CPU 累计 0.3205 ms）与 1 次全设备同步 \\
+\bottomrule
+\end{tabularx}
+\end{table}

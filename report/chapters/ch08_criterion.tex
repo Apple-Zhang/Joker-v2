@@ -1,0 +1,181 @@
+\chapter{对偶损失模块实现：\fn{src/criterion/}}
+\label{ch:criterion}
+
+损失模块只有两个文件：\src{src/criterion/collections.py}（188 行，定义抽象基类和 5 个损失类）与 \texttt{src/criterion/\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}.py}（15 行，定义工厂 \texttt{make\_criterion} 和导出）。\fn{gram} 和 \fn{kgrad} 给出 $\Kmat_{BB}$ 与 \fn{K_grad_rest} 后，块目标里的剩余部分 $d_B(z, y_B)$ 及其盒约束、曲率元数据由损失模块提供。\src{src/criterion/collections.py}（188 行）定义抽象基类与 5 个损失类，\texttt{src/criterion/\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}.py}（15 行）定义工厂 \texttt{make\_criterion} 和导出。它们的统一接口接收对偶矩阵 \fn{alpha}（形状 $(n, m)$）与标签 \fn{y}（形状 $(n, 1)$ 或 $(n, m)$），返回目标值、梯度、对角 Hessian 和盒上下界，同时用两个类属性告诉求解器该走一步 QP 还是多轮二次化。
+
+\section{抽象基类 \fn{DualCriterion}（\src{collections.py:8-43}）}
+
+基类定义（继承自 \fn{abc.ABC}）规定了所有子类必须实现的方法契约和默认元数据：
+\begin{itemize}
+  \item 两个类属性默认值：\texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic = False}（告诉求解器这个损失的对偶项是否本身就是二次函数）和 \texttt{box\_kind = "general"}（盒约束的类型标签，求解器只关心它是否等于 \fn{"unconstrained"}）。
+  \item \texttt{\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(self, c: float = 1.0)}：保存 \fn{self.c = c}（惩罚参数 $c = 1/\lambda$），\texttt{self.task\_\allowbreak{}type = None}，以及 \texttt{self.mu\_low = None}（证书停机所需的正曲率参数，默认 \fn{None} 表示不能用证书停机）。注意这里只有 \fn{c}，没有 \fn{lambda} 参数，传参时必须用 \fn{c}。
+  \item 五个带 \fn{@abstractmethod} 的方法（子类不实现就无法实例化该类）：
+    \begin{itemize}
+      \item \texttt{\_\_call\_\_(alpha, y)}：返回形状 $(m,)$ 的张量（沿第 0 维即样本维求和后的逐列值）——它是代码里被最小化的对偶目标中的非二次/损失部分 $d(\alpha, y)$，\textbf{不含 $\frac12 \alpha^\top K \alpha$ 项}（核矩阵二次项在外层 \texttt{\_block\_objective} 或求解器里另外加上）；
+      \item \fn{grad(alpha, y)}：返回与 \fn{alpha} 同形状的梯度矩阵；
+      \item \fn{hess(alpha, y)}：返回与 \fn{alpha} 同形状的\textbf{对角 Hessian 元素}（不是 $n \times n$ 矩阵！它返回的是对角线元素的矩阵形式，外层直接按 \fn{hessian * alpha} 或传给 \texttt{extra\_diag}）；
+      \item \texttt{primal\_\allowbreak{}obj(y\_\allowbreak{}pred, y)}：计算原始损失的\textbf{总和标量}（返回 0 维张量，包含系数 \fn{c}，用于 \fn{validation} 和 \texttt{eval\_primal\_dual}）；
+      \item \fn{box(y)}：返回元组 \fn{(lower, upper)}，两个张量形状与 \fn{y} 一致（通常为 $(b, 1)$，通过广播作用到 $(b, m)$ 的变量上）。
+    \end{itemize}
+  \item \fn{name()} 返回类名字符串；\texttt{\_\_str\_\_} 和 \texttt{\_\_repr\_\_} 默认返回 \texttt{f"\{ClassName\}(c=.\allowbreak{}.\allowbreak{}.\allowbreak{})"}（LogLoss 和 Huber 覆写了更详细的字符串）。
+\end{itemize}
+
+\section{\fn{SquaredHinge}（第 94--123 行）与继承家族}
+
+之所以先讲 \fn{SquaredHinge}（对应 L2 平方铰链 SVM，CLI 名 \fn{"svm"}），是因为 \fn{MeanSquareError} 和 \fn{Huber} 都直接继承自它！
+
+\begin{lstlisting}
+class SquaredHinge(DualCriterion):
+    dual_is_quadratic = True
+    box_kind = "semi_infinite"
+
+    def __init__(self, c: float = 1.0):
+        super().__init__(c)
+        self.task_type = "classification"
+        self.box_lower = 0
+        self.box_upper = float("inf")
+        self.mu_low = 1 / c
+\end{lstlisting}
+\begin{itemize}
+  \item 类属性覆写：\texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic = True}、\texttt{box\_\allowbreak{}kind = "semi\_\allowbreak{}infinite"}（半无限盒——一侧有限、一侧无穷，不过 \fn{box(y)} 具体对每个样本给有限下界或上界，两侧无穷的情况只在 MSE 中出现）。
+  \item 实例属性：\texttt{box\_lower=0}, \texttt{box\_upper=inf}（供初始化或通用参考），\texttt{mu\_low = 1 / c}（正数，支持 \texttt{eps\_cert} 证书停机），\texttt{task\_\allowbreak{}type = "classification"}。
+\end{itemize}
+
+它的五个方法实现（第 105--123 行）逐一对应公式：
+\begin{itemize}
+  \item \texttt{\_\_call\_\_(alpha, y)}：
+    \begin{lstlisting}
+return 0.5 * (alpha * alpha).sum(dim=0) / self.c - (alpha * y).sum(dim=0)
+    \end{lstlisting}
+    第一项 \texttt{(alpha * alpha).\allowbreak{}sum(dim=0)} 是沿样本维逐列求平方和，得到形状 $(m,)$；乘 $0.5 / c$ 得 $\frac{1}{2c}\norm{\alpha}_{\text{col}}^2$；减去 \texttt{(alpha * y).sum(dim=0)} 即 $\sum_i \alpha_i y_i$（逐元素相乘，当 \fn{y} 为 $(b, 1)$ 而 \fn{alpha} 为 $(b, m)$ 时自动广播到 $(b, m)$）。
+  \item \fn{grad(alpha, y)}：返回 \fn{alpha / self.c - y}（形状 $(b, m)$ 或按广播）。对 $\frac{1}{2c}\alpha^2 - \alpha y$ 逐元素求导正好是 $\alpha/c - y$。
+  \item \fn{hess(alpha, y)}：返回 \texttt{torch.ones\_\allowbreak{}like(alpha) / self.c}——每个位置都是常数 $1/c$，形状跟随 \fn{alpha}（不依赖当前 \fn{alpha} 的值）。
+  \item \texttt{primal\_\allowbreak{}obj(y\_\allowbreak{}pred, y)}：\texttt{0.5 * F.relu(1 - y\_\allowbreak{}pred * y).pow(2).sum() * self.c}。其中 \fn{F.relu(z)} 是 $\max(0, z)$（修正线性单元），\fn{.pow(2)} 平方，所以原始损失为 $\frac{c}{2}\sum_i \max(0, 1 - y_i \hat{f}_i)^2$（平方铰链损失），最后乘 \fn{self.c}。返回标量 0 维张量。
+  \item \fn{box(y)}（第 117--123 行）：
+    \begin{lstlisting}
+lower = -torch.inf * torch.ones_like(y)
+upper = torch.inf * torch.ones_like(y)
+mask_pos = y > 0
+lower[mask_pos] = 0
+upper[~mask_pos] = 0
+return lower, upper
+    \end{lstlisting}
+    先建满负无穷的下界和满正无穷的上界；然后对标签为正（\fn{y > 0}）的位置，把下界设为 $0$（即约束 $\alpha_i \ge 0$，上界仍 $+\infty$）；对标签非正（\fn{y <= 0}，代码用取反 \texttt{\textasciitilde mask\_\allowbreak{}pos}，若标签取值为 $\pm 1$ 则就是 $y_i = -1$ 的位置）把上界设为 $0$（即约束 $\alpha_i \le 0$，下界仍 $-\infty$）。合并起来就是 $y_i > 0 \Rightarrow \alpha_i \in [0, \infty)$，$y_i < 0 \Rightarrow \alpha_i \in (-\infty, 0]$，等价于 $y_i \alpha_i \ge 0$。
+    这里用布尔索引 \texttt{lower[mask\_pos] = 0} 在 GPU 上会启动 \texttt{index\_put\_} 类 kernel（每轮 SQP 调用一次 \fn{box(y)}，主块只调一次，成本可忽略）。
+\end{itemize}
+
+\subsection{\fn{MeanSquareError}（第 126--139 行）——继承重写的艺术}
+\fn{MeanSquareError}（MSE，KRR 用）继承 \fn{SquaredHinge}，只改了 4 处，其余全部继承：
+\begin{itemize}
+  \item 类属性 \texttt{box\_\allowbreak{}kind = "unconstrained"}（供求解器直接走无约束 Cholesky 路径）；\texttt{dual\_is\_quadratic} 继承父类仍为 \fn{True}，\texttt{mu\_low} 在父类构造器里仍设为 \fn{1/c}。
+  \item \texttt{\_\_init\_\_}：调 \texttt{super().\allowbreak{}\_\_init\_\_(c)} 后，把 \texttt{self.task\_type} 改成 \fn{"regression"}，把 \texttt{self.box\_lower} 改为 \fn{-float("inf")}、\texttt{self.box\_upper} 改为 \fn{float("inf")}。
+  \item \textbf{没有覆写 \texttt{\_\_call\_\_}、\fn{grad}、\fn{hess}}——直接沿用父类的 $\frac{1}{2c}\alpha^2 - \alpha y$、$\alpha/c - y$、$1/c$！这就是为什么表 \ref{tab:criteria-overview} 里 MSE 和 SVM 的 \texttt{\_\_call\_\_} 公式一模一样，差别只在 box 和 \texttt{primal\_obj}。单测 \texttt{test\_\allowbreak{}quadratic\_\allowbreak{}dual\_\allowbreak{}metadata\_\allowbreak{}matches\_\allowbreak{}hessian\_\allowbreak{}and\_\allowbreak{}boxes} 专门断言了这三兄弟的 \texttt{dual\_is\_quadratic}、\texttt{mu\_low} 和 \fn{hess} 完全一致。
+  \item 覆写 \texttt{primal\_obj}：\texttt{0.5 * (y\_\allowbreak{}pred - y).pow(2).sum() * self.c}（$\frac{c}{2}\sum (\hat{y}-y)^2$）。
+  \item 覆写 \fn{box}：直接返回 \texttt{(self.box\_\allowbreak{}lower * ones, self.box\_\allowbreak{}upper * ones)}——两个全无穷张量（torch 的 \texttt{torch.\allowbreak{}clamp(x, -inf, inf)} 不会约束任何有限值）。
+\end{itemize}
+
+\subsection{\fn{Huber}（第 142--161 行）——对偶是纯二次加有限盒}
+\fn{Huber} 同样继承 \fn{SquaredHinge}：
+\begin{itemize}
+  \item 类属性只改 \texttt{box\_kind = "finite"}（有限盒）。
+  \item \texttt{\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(self, c=1.0, delta=0.5)}：调父类构造器（\texttt{mu\_low} 依然为 \fn{1/c}，\texttt{\_\_call\_\_/grad/hess} 依然全部继承父类的二次表达式！），把 \texttt{self.task\_\allowbreak{}type = "regression"}，存 \fn{self.delta = delta}，设盒边界 \texttt{self.box\_\allowbreak{}lower = -c * delta} 和 \texttt{self.box\_\allowbreak{}upper = c * delta}。
+  \item \texttt{primal\_obj} 调 PyTorch 官方函数 \texttt{F.huber\_\allowbreak{}loss(y\_\allowbreak{}pred, y, delta=self.delta, reduction="sum") * self.c}。PyTorch 的 \texttt{huber\_loss} 定义为 $|z| \le \delta$ 时 $\frac12 z^2$，否则 $\delta(|z| - \frac12 \delta)$（采用 PyTorch 的 Huber 定义，参数为 \fn{delta}）。这里对应的对偶函数在 $[-c\delta, c\delta]$ 区间内部就是二次函数 $\frac{1}{2c}\alpha^2 - y\alpha$，所以内层一次 box-QP 求解即可精确完成块更新（无需二次化外循环）。
+  \item \fn{box(y)} 忽略 \fn{y} 的具体数值（只用 \texttt{torch.ones\_like(y)} 确定形状），返回全为 $-c\delta$ 的下界和全为 $+c\delta$ 的上界。
+  \item 覆写 \texttt{\_\_str\_\_}（及 \texttt{\_\_repr\_\_}）显示 \texttt{Huber(c=.\allowbreak{}.\allowbreak{}.\allowbreak{}, delta=.\allowbreak{}.\allowbreak{}.\allowbreak{})}。
+\end{itemize}
+
+\section{\fn{LogLoss}（第 46--91 行）：对数熵目标与浮点边界保护}
+\label{sec:logloss-code}
+LogLoss 对应核逻辑回归（KLR，CLI 名 \fn{"log"}），也是唯一一个熵共轭对偶损失。它的边界和常数处理最多，我们逐段精读。
+
+\subsection{构造器与浮点边界保护（第 49--60 行）}
+\begin{lstlisting}
+def __init__(self, c: float = 1.0, dtype: torch.dtype = torch.float64):
+    super().__init__(c)
+    self.task_type = "classification"
+    self.c_eps = torch.nextafter(
+        torch.tensor(c, dtype=dtype), torch.tensor(0.0, dtype=dtype)
+    ).item()
+    self.eps = c - self.c_eps
+    self.box_lower = self.eps
+    self.box_upper = self.c_eps
+    self.max_hess = (1 / self.eps) ** 0.5
+    self.mu_low = 4 / c
+    self.const = -c * log(c)
+\end{lstlisting}
+
+\begin{itemize}
+  \item \texttt{c\_\allowbreak{}eps = torch.nextafter(tensor(c, dtype), tensor(0, dtype)).item()}：\texttt{torch.nextafter(a, b)} 返回在浮点数轴上\textbf{从 \fn{a} 朝 \fn{b} 方向移动一个最小浮点间距（1 ULP）}后的那个浮点数！朝 $0$ 方向走，所以 \texttt{c\_eps} 是比 $c$ 小一个 ULP 的浮点数（例如 $c=1.0$ 且 FP64 时 \texttt{c\_eps} $\approx 0.9999999999999999$）。
+  \item \texttt{self.eps = c - self.c\_\allowbreak{}eps}：这个间距在 FP64 下约为 $2^{-53} \approx 1.11 \times 10^{-16}$，在 FP32 下约为 $5.96 \times 10^{-8}$。当 \fn{c} 很大（例如 $10^5$）且 dtype 为 FP32 时，$c$ 附近的一个 ULP 约为 $0.0078$，\fn{eps} 随之自动放大。若写死固定常数 $10^{-6}$，在 \fn{c} 大时会过大压缩有效区间，或在低精度下因舍入而得到 \fn{eps=0}；用 \fn{nextafter} 取真实浮点间距则严格保证 $c_{\varepsilon} < c$。同时 \texttt{box\_lower = eps > 0}、\texttt{box\_\allowbreak{}upper = c\_\allowbreak{}eps < c}，保证区间两端离 $0$ 和 $c$ 都至少隔了一个 ULP。
+  \item \texttt{self.max\_\allowbreak{}hess = (1 / self.eps) ** 0.5}：Hessian 截断上限。为什么要截断？看下面的 \fn{hess} 公式 $c / (t(c - t))$：当 $t$ 无限接近 $0$ 或 $c$ 时，分母 $t(c-t) \to 0$，曲率趋于无穷，使二次模型 $\Kmat_{BB} + \diag(h)$ 的对角项急剧增大并恶化 PCG 条件数。截断上限 $\sqrt{1/\text{eps}}$（FP64 默认下约 $9.5 \times 10^7$）把最大 Hessian 限制在可控范围内。
+  \item \texttt{self.mu\_low = 4 / c}：证书用的正参数。对函数 $g(t) = t\ln t + (c-t)\ln(c-t)$，其二阶导 $g''(t) = 1/t + 1/(c-t) = c/(t(c-t))$ 在 $t = c/2$ 处取得最小值 $4/c$——所以 $4/c$ 是它在整个定义域上的最小曲率（这里只作数值陈述，不做推导），给 \texttt{compute\_eps\_cert} 当 \texttt{mu\_low} 使用。
+  \item \texttt{self.\allowbreak{}const = -c * log(c)}：来自 Python \fn{math.log} 的常数 $-c\ln c$。
+\end{itemize}
+
+\subsection{五个核心方法与区间符号约定}
+\begin{enumerate}
+  \item \texttt{\_\allowbreak{}\_\allowbreak{}call\_\allowbreak{}\_\allowbreak{}(self, alpha, y)}（第 62--66 行）：
+    \begin{lstlisting}
+alpha_y = alpha * y
+return (alpha_y * alpha_y.log()).sum(dim=0) + (
+    (self.c - alpha_y) * (self.c - alpha_y).log()
+).sum(dim=0) - self.const * y.size(0)
+    \end{lstlisting}
+    令逐元素变量 $t_i = \alpha_i y_i$（记作 \texttt{alpha\_y}），逐样本值是 $t_i \ln t_i + (c - t_i)\ln(c - t_i)$，沿样本维求和后再减去 \texttt{self.const * y.size(0)}。代入 \fn{const} $= -c\ln c$，最后一项为 $-(-c\ln c) \cdot N_{\text{blk}} = +N_{\text{blk}} c \ln c$（注意常数项的符号：代码是 \texttt{- self.\allowbreak{}const * y.\allowbreak{}size(0)}，\fn{const} 本身是负数，所以减出来是加 $+c N_{\text{blk}} \ln c$）。
+    常数项乘以 \fn{y.size(0)}（当前块的样本行数 $b$）——对于同一个全局对偶问题，任何块的常数项都只是加上一个与 $\alpha_B$ 无关的常数，不影响最优解位置，加上它是为了让目标值的数值尺度和绝对零点更接近参考实现（在块大小固定时完全不影响梯度）。
+    如果 \fn{alpha} 严格在 \fn{box} 内（$t \in [\varepsilon, c_\varepsilon]$），则 $t > 0$ 且 $c - t > 0$，两个对数 \fn{.log()} 的自变量严格为正，绝不会触发 \fn{log(0) = -inf} 或负数 \fn{NaN}！这正是初始化必须把 $\alpha$ 放在区间内部的原因。
+  \item \texttt{grad(self, alpha, y)}（第 68--70 行）：先算 \texttt{alpha\_y = alpha * y}，返回 \texttt{y * (alpha\_\allowbreak{}y / (self.c - alpha\_\allowbreak{}y)).log()}。数学形式是 $y \ln\frac{t}{c-t}$（其中 $t = \alpha y$）。注意链式法则里对 $\alpha$ 求导会带一个 $y$，所以外面再乘一次 \fn{y}（当 $y = \pm 1$ 时 $y^2=1$，括号外保留 \fn{y} 相当于修正链式法则）。shape 与 \fn{alpha} 相同。
+  \item \texttt{hess(self, alpha, y)}（第 72--75 行）：计算 \texttt{hess = self.c / (alpha\_\allowbreak{}y * (self.c - alpha\_\allowbreak{}y))}，再 \texttt{return hess.clamp(max=self.max\_\allowbreak{}hess)}。对角 Hessian 公式对应 $c/(t(c-t))$，并用 \fn{clamp(max=...)} 限制上界为 \texttt{max\_hess}（不做下界截断，因为 $t \in (0,c)$ 时分母为正，曲率恒正且最小为 $4/c$）。同样注意：\texttt{\_\_call\_\_} 和 \fn{grad} 都是对 \fn{t = alpha*y} 的函数形式再乘标签 \fn{y} 的约定——在分类单标签 \fn{y} 形状 $(b,1)$ 下，外层 \fn{alpha} 与 \fn{y} 逐元素相乘就是代码的工作定义，直接按代码使用即可。
+  \item \texttt{primal\_\allowbreak{}obj(self, y\_\allowbreak{}pred, y)}（第 77--78 行）：\texttt{F.softplus(-y\_\allowbreak{}pred * y).sum() * self.c}。PyTorch 的 \fn{softplus(z)} = $\ln(1 + e^z)$，数值稳定（当 $z$ 很大时内部自动用 $z + \ln(1+e^{-z})$ 避免 \fn{exp} 溢出，比手写 \texttt{torch.\allowbreak{}log(1 + torch.\allowbreak{}exp(.\allowbreak{}.\allowbreak{}.\allowbreak{}))} 稳定得多）。乘 \fn{c} 返回总和。
+  \item \fn{box(self, y)}（第 80--86 行）：
+    \begin{lstlisting}
+mask_pos = y > 0
+lower = self.box_lower * torch.ones_like(y)
+upper = self.box_upper * torch.ones_like(y)
+lower[~mask_pos] = -self.box_upper
+upper[~mask_pos] = -self.box_lower
+return lower, upper
+    \end{lstlisting}
+    这里给出了 \fn{alpha} 的符号约定：对 $y_i > 0$ 的样本，盒区间为 $[\varepsilon, c_\varepsilon]$；对 $y_i \le 0$ 的样本，盒区间为 $[-c_\varepsilon, -\varepsilon]$。无论 $y_i$ 正负，乘积 $t_i = \alpha_i y_i$ 都落在 $[\varepsilon, c_\varepsilon]$ 内。这也解释了 \fn{Joker.__init__} 初始化中的 \texttt{self.alpha.mul\_\allowbreak{}(self.y)}：初始 \fn{alpha} 为正数，乘上 $y_i$ 后恰好把正标签样本映到正半轴、负标签样本映到负半轴。
+    单测 \texttt{test\_\allowbreak{}outer\_\allowbreak{}returns\_\allowbreak{}strictly\_\allowbreak{}feasible\_\allowbreak{}huber\_\allowbreak{}and\_\allowbreak{}l2svc} 虽然没直接测 LogLoss 的盒违反，但 \texttt{test\_\allowbreak{}exact\_\allowbreak{}model\_\allowbreak{}state\_\allowbreak{}update\_\allowbreak{}and\_\allowbreak{}log\_\allowbreak{}initialization} 跑了 LogLoss 初始化并验证了 \fn{beta} 一致性。
+  \item 类属性：\texttt{box\_kind = "finite"}，\texttt{dual\_is\_quadratic} 继承基类默认 \fn{False}（因此外层会按 SQP 二次化循环处理），\texttt{task\_\allowbreak{}type = "classification"}。\texttt{\_\_str\_\_} 显示 \texttt{LogLoss(c=..., eps=..., max\_\allowbreak{}hess=...)}。
+\end{enumerate}
+
+\section{\fn{EpsInsensitive}（第 164--188 行）——SVR 的非光滑线性项}
+
+对应 $\varepsilon$-不敏感支持向量回归（SVR，CLI 名 \fn{"svr"}），直接继承 \fn{DualCriterion}（不继承 \fn{SquaredHinge}，因为它的 \texttt{\_\_call\_\_} 含绝对值而不是二次项）：
+\begin{itemize}
+  \item 类属性：\texttt{box\_kind = "finite"}，\texttt{dual\_is\_quadratic} 为 \fn{False}。
+  \item \texttt{\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(self, c=1.0, eps=0.1)}：\fn{self.c = c}，盒边界 \texttt{self.box\_lower = -c}、\texttt{self.box\_upper = c}（对称有限盒 $[-c, c]$），不敏感带宽 \fn{self.eps = eps}。\textbf{注意没有设置 \texttt{self.mu\_low}}——继承基类的 \texttt{mu\_low = None}！这个 \fn{None} 直接导致外层 \fn{minimize} 把求解模式强制改为 \texttt{stop\_\allowbreak{}mode="kkt", use\_\allowbreak{}graph=False}（第 \ref{ch:optimizer} 章会讲）。
+  \item \texttt{\_\_call\_\_(alpha, y)}：\texttt{alpha.\allowbreak{}abs().\allowbreak{}sum(dim=0) * self.\allowbreak{}eps - (alpha * y).\allowbreak{}sum(dim=0)}，即 $\varepsilon \sum_i |\alpha_i| - \sum_i \alpha_i y_i$。这是分段线性的绝对值函数（在 $\alpha=0$ 处不可导）。
+  \item \fn{grad(alpha, y)}：\texttt{alpha.\allowbreak{}sign() * self.\allowbreak{}eps - y}——用次梯度 $\varepsilon \operatorname{sign}(\alpha) - y$ 做局部线性化梯度。
+  \item \fn{hess(alpha, y)}：\texttt{torch.zeros\_\allowbreak{}like(alpha)}——线性化项的二阶导数给全零（局部曲率只来自核矩阵 $\Kmat_{BB}$ 本身）。
+  \item \texttt{primal\_\allowbreak{}obj(y\_\allowbreak{}pred, y)}：\texttt{loss = ((y\_\allowbreak{}pred - y).abs() - self.eps).clamp(min=0)} 后 \texttt{loss.sum() * self.c}，即 $c \sum \max(0, |\hat{y}_i - y_i| - \varepsilon)$（超出 $\varepsilon$ 管道的残差才计入损失）。
+  \item \fn{box(y)}：返回全 $-c$ 和全 $+c$ 张量（\texttt{box\_\allowbreak{}lower * ones\_\allowbreak{}like(y), box\_\allowbreak{}upper * ones\_\allowbreak{}like(y)}）。
+\end{itemize}
+
+\section{工厂 \texttt{make\_criterion}（\texttt{src/criterion/\_\_init\_\_.py:3-15}）}
+\begin{lstlisting}
+def make_criterion(criterion: str, c: float = 1.0, **kwargs) -> DualCriterion:
+    if criterion == "mse":
+        return MeanSquareError(c=c)
+    elif criterion == "huber":
+        delta = kwargs.get("delta", kwargs.get("delta_huber", 0.5))
+        return Huber(c=c, delta=0.5 if delta is None or delta <= 0 else delta)
+    elif criterion == "svm":
+        return SquaredHinge(c=c)
+    elif criterion == "log":
+        return LogLoss(c=c, dtype=kwargs["dtype"])
+    elif criterion == "svr":
+        return EpsInsensitive(c=c, eps=kwargs["eps"])
+    else:
+        raise ValueError(f"Unknown criterion: {criterion}")
+\end{lstlisting}
+参数名与回退细节：
+\begin{itemize}
+  \item \fn{huber} 同时兼容参数名 \fn{delta}（位置优先）和 \texttt{delta\_huber}（CLI 参数 \texttt{--delta\_huber} 在 \texttt{run\_config.py:121} 以 \texttt{delta=self.config["delta\_\allowbreak{}huber"]} 键名传入——\texttt{run\_config.py} 用 \fn{delta} 作 key，而单测 \texttt{test\_\allowbreak{}huber\_\allowbreak{}factory\_\allowbreak{}accepts\_\allowbreak{}cli\_\allowbreak{}name\_\allowbreak{}and\_\allowbreak{}default} 直接传 \texttt{delta\_huber=0.25} 也测了另一条分支！）。若 \fn{delta} 为 \fn{None} 或 $\le 0$（如单测传 \fn{-1}），自动回退为默认 \fn{0.5}。
+  \item \fn{log} 分支用 \fn{kwargs["dtype"]} 方括号取值——如果调用者忘了传 \fn{dtype} 会直接抛 \fn{KeyError: 'dtype'}（不会用 \fn{LogLoss} 默认的 FP64）！\texttt{run\_config.py:123} 显式传了 \texttt{dtype=self.\allowbreak{}config["dtype"]}（默认 \fn{torch.float32}）所以正常；\fn{svr} 分支同理必须有 \fn{eps} 键（\texttt{run\_config.py} 传 \texttt{eps=self.config["eps\_\allowbreak{}insensitive"]}，默认 $0.1$）。
+  \item 文件末尾的 \texttt{\_\_all\_\_} 只包含 \texttt{"make\_\allowbreak{}criterion", "MeanSquareError", "Huber", "SquaredHinge", "LogLoss", "EpsInsensitive"}（不含基类 \fn{DualCriterion}，但因为文件开头写了 \texttt{from .\allowbreak{}collections import *}，直接 \texttt{from criterion import DualCriterion} 在模块属性查找上仍然可行）。
+\end{itemize}
+
+损失类把块目标封装成数值函数、盒边界以及 \fn{dual_is_quadratic} 与 \fn{mu_low} 两个开关。下一章的优化器正是读取这些开关来决定走 Cholesky、图化 DW-ADMM 还是 eager KKT 路径。

@@ -1,0 +1,118 @@
+\chapter{代码中用到的公式与恒等式速查}
+\label{app:cheatsheet}
+
+本附录汇总正文中直接由代码计算的代数恒等式、目标函数与停机判据，便于阅读或调试源码时对照查阅。每条公式均标注对应的源文件与行号。
+
+\section{距离与核函数的代数恒等式}
+
+\begin{enumerate}
+  \item \textbf{平方距离展开（\src{src/kernels/kernel.py:14-23}）}：
+    \[
+      d^2_{ij} = \max\!\big(\norm{\xv_i}^2 + \norm{\xv_j}^2 - 2 \xv_i^\top \xv_j,\ 0\big),
+    \]
+    其中代码用 \texttt{addmm\_\allowbreak{}(x, y.t(), beta=1, alpha=-2)} 原位完成 $-2 x y^\top$ 项；仅当 \fn{x is y}（同一 Python 对象）时把对角线强制清零。Triton kernel 里则直接用 \fn{r_stat} 与 \fn{c_stat} 配合 \fn{dot} 算（见下一条）。
+  \item \textbf{Flash 统计量组合（\src{src/kernels/flash.py:66-74} 与 \src{src/kernels/triton_dot.py:67-75}）}：
+    \begin{itemize}
+      \item RBF：host \texttt{stat\_\allowbreak{}i = -gamma * log2e * norm2\_\allowbreak{}i}，kernel 内 \texttt{exponent = dot * (2*gamma*log2e) + r\_\allowbreak{}stat + c\_\allowbreak{}stat}。因为
+        \[
+          2\gamma \log_2 e \cdot (\xv_i^\top \xv_j) - \gamma \log_2 e (\norm{\xv_i}^2 + \norm{\xv_j}^2) = -\gamma \log_2 e \norm{\xv_i - \xv_j}^2,
+        \]
+        所以 \texttt{k = exp2(min(exponent, 0))} $= \exp(-\gamma \norm{x_i-x_j}^2)$（截断到 $\le 1$）。
+      \item Matern-1/2 与 Student-t：host \fn{stat_i = norm2_i}，kernel 内 \texttt{dist2 = max(r\_\allowbreak{}stat + c\_\allowbreak{}stat - 2*dot, 0)}，再分别 \texttt{exp2(-gamma*log2e*sqrt(dist2))} 与 \fn{1/(1+gamma*dist2)}。
+    \end{itemize}
+  \item \textbf{ArcCos 核值（order 0 / 1，\src{src/kernels/kernel.py:368-382} 与 \texttt{triton\_\allowbreak{}dot.py:76-89}）}：
+    \[
+      \cos\theta_{ij} = \clamp\!\left(\frac{\xv_i^\top \xv_j}{\norm{\xv_i}\norm{\xv_j}}, -1, 1\right),\qquad
+      \theta_{ij} = \arccos(\cos\theta_{ij}),
+    \]
+    仅当两端范数均大于 0 时有效（否则核值强制为 0）：
+    \[
+      k^{(0)} = 1 - \frac{\theta}{\pi}, \qquad
+      k^{(1)} = \norm{\xv_i}\norm{\xv_j}\,\frac{\sin\theta + (\pi - \theta)\cos\theta}{\pi},\quad \sin\theta = \sqrt{\max(1-\cos^2\theta, 0)}.
+    \]
+\end{enumerate}
+
+\section{块目标、交叉梯度与状态不变量}
+
+\begin{enumerate}
+  \item \textbf{全局不变量与块交叉项（\src{src/joker.py:157, 335-350, 394}）}：在 \fn{Joker} 中，\fn{beta} 维护的是 $\beta = \Kmat \alpha$；而在 \fn{InexactJoker} 中 \fn{beta} 存的是特征权重 $\thv_{\text{feat}}$。精确核下传给求解器的块交叉线性项为
+    \begin{equation}
+      K_{\text{grad\_rest}} = \beta_B - \Kmat_{BB}\alpha_B = \sum_{j \notin B} \Kmat_{B, j}\alpha_j \approx \Kmat_{B,-B}\alpha_{-B}.
+    \end{equation}
+  \item \textbf{状态更新的增量形式（\src{src/joker.py:335-357}）}：设 $\Delta\alpha_B = \alpha_B^{\text{new}} - \alpha_B^{\text{old}}$，则
+    \begin{equation}
+      \beta^{\text{new}} = \beta^{\text{old}} + \Kmat_{:,B}\,\Delta\alpha_B \quad (\fn{block_update} \text{ 计算最后一项}),
+    \end{equation}
+    先更新 \fn{beta} 再把 \texttt{self.alpha[sl].copy\_\allowbreak{}(new\_\allowbreak{}alpha)}，保持 \fn{beta} 与新 \fn{alpha} 严格一致。
+  \item \textbf{RFF 特征权重与增量更新（\src{src/kernels/rff.py:92-120, 141-165}）}：
+    \[
+      \thv_{\text{feat}} = \Psimat^\top \alpha \in \Real^{M \times m},\qquad
+      \Psimat = \sqrt{\frac{2}{M}}\cos(X W + b^\top),\qquad
+      \Kmat_{BB} \approx \Psimat_B \Psimat_B^\top = \sum_c \Psimat_{B,c}\Psimat_{B,c}^\top.
+    \]
+    参数更新只需要当前块特征：$\Delta\thv_{\text{feat}} = \Psimat_B^\top \Delta\alpha_B = \sum_c \Psimat_{B,c}^\top \Delta\alpha_B$（对应 \texttt{mm(psi\_\allowbreak{}cache\_\allowbreak{}slice.T, delta\_\allowbreak{}bf16, out\_\allowbreak{}dtype=float32)} 或回退的 \fn{mm(phase.T, delta)}）。
+  \item \textbf{二次模型右端常数 \fn{Y}（\src{src/optim/admm.py:70-71, 108-110}）}：
+    \begin{equation}
+      Y = h \odot \alpha - \text{grad\_f} - K_{\text{grad\_rest}},\qquad h = \texttt{hess}(\alpha, y).
+    \end{equation}
+    推导消去重复块矩阵乘只需一行代数：因为真实块梯度是 \texttt{g = grad\_\allowbreak{}f + K\_\allowbreak{}grad\_\allowbreak{}rest + K\_\allowbreak{}BB @ alpha}，而二次代理 $\frac12 z^\top \bar{Q} z - Y^\top z$ 在 $z=\alpha$ 处满足 $Y = \bar{Q}\alpha - g$（其中 $\bar{Q}\alpha = \Kmat_{BB}\alpha + h\alpha$），两式相减 $\Kmat_{BB}\alpha$ 抵消即得上式。对 MSE/Huber/SVM（$h = 1/c$，$\text{grad\_f} = \alpha/c - y$）进一步化简为：
+    \[
+      Y = \frac{\alpha}{c} - \left(\frac{\alpha}{c} - y\right) - K_{\text{grad\_rest}} = y - K_{\text{grad\_rest}}.
+    \]
+    此时无约束 MSE 的精确解为 $(\Kmat_{BB} + \frac1c I) X = y - K_{\text{grad\_rest}}$，对应 \texttt{solve\_\allowbreak{}unconstrained\_\allowbreak{}cholesky}。
+  \item \textbf{真实块目标值（\src{src/optim/admm.py:74-79}，按列返回形状 $(m,)$）}：
+    \[
+      F_B(z) = \texttt{criterion}(z, y_B) + \sum_i z_{ij} (K_{\text{grad\_rest}})_{ij} + \frac12 z^\top \Kmat_{BB} z.
+    \]
+\end{enumerate}
+
+\section{ADMM、PCG 与证书的计算公式对照}
+
+\begin{enumerate}
+  \item \textbf{单轮 ADMM sweep 的代码公式（\src{src/optim/superadmm_qp.py:333-377} 与 \fn{470-488}）}：
+    \begin{align}
+      \text{shift} &= \sigma + R, \qquad \text{rhs} = \sigma X + R \odot Z - \text{Ydual} + Y,\\
+      M(X_{\text{new}}) &= \Kmat + \diag(h + \text{shift}), \qquad X_{\text{new}} \approx M^{-1}\text{rhs}\ (\text{用固定步 PCG 近似}),\\
+      Z &\leftarrow \clamp\!\left(X_{\text{new}} + \frac{\text{Ydual}}{R},\ \text{lower},\ \text{upper}\right), \qquad
+      \text{Ydual} \leftarrow \text{Ydual} + R \odot (X_{\text{new}} - Z),\\
+      R_{ij} &\leftarrow
+      \begin{cases}
+        \min\!\big(\text{bound},\, \alpha_{\text{grow}} R_{ij}\big) & \text{若 } Z_{ij} \le \text{lower}_{ij} \text{ 或 } Z_{ij} \ge \text{upper}_{ij},\\
+        \max\!\big(1/\text{bound},\, R_{ij}/\alpha_{\text{grow}}\big) & \text{否则}.
+      \end{cases}
+    \end{align}
+    代码记号与标准未缩放 ADMM 文献记号对照（仅记号翻译，无理论内容）：代码 \fn{X} 是未投影变量 $x$，代码 \fn{Z} 是分裂投影变量 $z$（约束条件即 $X - Z = 0$），代码 \fn{Ydual} 是未缩放拉格朗日乘子 $y_{\text{lm}}$（等于缩放乘子 $u$ 乘上惩罚系数 $\rho$），代码 \fn{R} 是逐坐标惩罚对角 $\diag(\rho_{ij})$。因此标准式 $u + (x - z)$ 乘 $\rho$ 后对应代码的 \fn{Ydual + R*(X - Z)}。
+  \item \textbf{\fn{_fixed_pcg} 变量名对照（\src{superadmm_qp.py:237-260}）}：对线性系统 $M x = \text{rhs}$（$M = \Kmat + \diag(h + \text{shift})$）：
+
+  \begin{table}[htbp]
+  \centering
+  \small
+  \begin{tabularx}{\linewidth}{L{3.2cm}L{5.4cm}Y}
+  \toprule
+  代码变量 & 初始值 & 每轮更新式与数学含义 \\
+  \midrule
+  \fn{p} & \fn{X.clone()}（warm start） & \fn{p += step * d}：近似线性系统解向量矩阵 \\
+  \fn{r} & \texttt{rhs - (K@p + (h+shift)*p)} & \fn{r -= step * Bd}：残差 $\text{rhs} - Mp$ \\
+  \fn{inv_diag} & \texttt{1 / (Qdiag + shift)}（截最小正数） & 常数不变：Jacobi 预条件对角逆 \\
+  \fn{z} & \fn{r * inv_diag} & \fn{z = r * inv_diag}：预条件残差 $M_D^{-1} r$ \\
+  \fn{d} & \fn{z.clone()} & \fn{d = z + beta * d}：搜索方向 \\
+  \fn{step}（即 $\alpha_{\text{PCG}}$） & 由首项计算 & \fn{rz / dBd}（无效时分母置 1 结果置 0），\texttt{dBd = (d * Bd).\allowbreak{}sum(dim=0)} \\
+  \fn{beta}（即 $\beta_{\text{PCG}}$） & 由首项计算 & \fn{rz_new / rz}（\fn{valid_rz} 保护），\fn{rz} 为 \fn{(r*z).sum(dim=0)} \\
+  \bottomrule
+  \end{tabularx}
+  \end{table}
+
+  \item \textbf{\fn{compute_eps_cert} 各分量（\src{superadmm_qp.py:263-281}）}：
+    \begin{itemize}
+      \item \fn{QZ} $= \Kmat Z + h \odot Z$（当 \fn{extra_diag=h} 传入时）；\fn{fZ} $= \frac12 \sum (Z \odot QZ) - \sum (Y \odot Z)$（按列 \fn{sum(dim=0)} 得 $(m,)$）；
+      \item \fn{decrease} $= f_0 - f_Z$（即下降量 $D$，$(m,)$）；
+      \item \fn{nu}：仅在 \texttt{(Z >= upper) \& (Ydual > 0)} 或 \texttt{(Z <= lower) \& (Ydual < 0)} 的位置等于 \fn{Ydual}，其余为 0；
+      \item \fn{residual} $= QZ - Y + \text{nu}$，\fn{residual2} $= \sum_i \text{residual}_{ij}^2$（按列平方和，2 范数平方）；
+      \item \fn{eps}：当 $D > 0$ 为 \texttt{min(1, 2*residual2 / (mu\_\allowbreak{}low * D))}；当 $D \le 0$ 时若 \fn{residual2 == 0} 给 $0$，否则给 $1$。停机要求 \texttt{(eps <= eps\_\allowbreak{}target).all()}（所有目标列同时满足）。
+    \end{itemize}
+  \item \textbf{滑动平均的等权算术平均等价性（\src{src/joker.py:237-243}）}：从 $k = w$（\fn{warm_iters}）开始令 $t_k = 1/(k - w + 1)$，递推 $\bar{\alpha}_k = (1 - t_k)\bar{\alpha}_{k-1} + t_k \alpha_k$。归纳两步：$k=w$ 时 $t_w=1$ 得 $\bar{\alpha}_w = \alpha_w$；若 $k-1$ 时 $\bar{\alpha}_{k-1} = \frac{1}{m_{k-1}}\sum_{j=w}^{k-1}\alpha_j$（其中 $m_k = k-w+1$ 为已累计个数），则
+    \[
+      \bar{\alpha}_k = \frac{m_k - 1}{m_k}\cdot \frac{1}{m_k - 1}\sum_{j=w}^{k-1}\alpha_j + \frac{1}{m_k}\alpha_k = \frac{1}{m_k}\sum_{j=w}^{k}\alpha_j.
+    \]
+    所以它确实是后半程所有迭代值的精确等权平均，只需 $O(1)$ 额外内存。
+\end{enumerate}

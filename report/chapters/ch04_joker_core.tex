@@ -1,0 +1,288 @@
+\chapter{外层模型模块实现：\fn{src/joker.py}}
+\label{ch:joker-core}
+
+\src{src/joker.py}（622 行）定义外层控制器 \fn{Joker} 与 \fn{InexactJoker}。第 \ref{ch:infra} 章的四段热路径在这里落成具体的方法调用顺序：每个外层步从选块器拿到下标区间，依次取得 $\Kmat_{BB}$ 与 \fn{K_grad_rest}，调用 \fn{optim.minimize} 求新系数，再按先更新缓存、后覆盖 \fn{alpha} 的次序提交状态。基类维护 $(N,m)$ 的 $\bv = \Kmat\av$；子类把 \fn{beta} 重绑为 $(M,m)$ 的特征权重，并接入异步预取与流式评估。
+
+\section{模块导入与 \fn{_auto_incore}}
+文件开头的导入（\src{src/joker.py:1-21}）反映了后端的装配方式：
+\begin{itemize}
+  \item \texttt{from criterion.\allowbreak{}collections import LogLoss}：判断 LogLoss 用的是具体类名 \texttt{isinstance(criterion, LogLoss)}，而不是字符串名字。
+  \item \texttt{from kernels.\allowbreak{}flash import FlashDotKernelBackend}、\texttt{from kernels.\allowbreak{}rff import ChunkedRFFBackend}：外层直接硬编码引用了两个专用后端类并用 \fn{isinstance} 分派——外层采用的是“通用基类接口 + 两个显式专用后端”的装配结构，而非动态插件注册表。
+  \item \texttt{from data.\allowbreak{}prefetch import AsyncBlockPrefetcher, PrefetchBatch}：只有 \fn{InexactJoker} 用到这两个类，基类 \fn{Joker} 完全不感知预取器。
+\end{itemize}
+
+\texttt{\_\allowbreak{}auto\_\allowbreak{}incore(x, device)}（第 24--29 行）在第 \ref{sec:ooc-infra} 节已经看过逻辑，这里强调它的返回值类型和边界：当 \fn{x} 已经在 GPU 上（\fn{x.is_cuda}）或目标设备不是 CUDA 时直接返回 Python 布尔 \fn{True}（此时即使传入的是很大的 CPU 张量且 \fn{device="cpu"}，也返回 \fn{True}，因为反正没有往 GPU 搬）；否则用 \texttt{torch.cuda.mem\_\allowbreak{}get\_\allowbreak{}info} 查询当前设备的 \fn{free_bytes}（空闲显存，单位字节），比较 \texttt{x.numel() * x.element\_\allowbreak{}size()} 是否严格小于 \texttt{min(4 << 30, free\_\allowbreak{}bytes // 4)}（\fn{4 << 30} 是左移运算，等于 $4 \times 2^{30} = 4\ \text{GiB}$ 字节）。
+
+\section{\fn{Joker.__init__}：参数、数据放置、后端选择与初始化}
+构造器签名（\src{src/joker.py:33-46}）为：
+\begin{lstlisting}
+def __init__(self, x, y, dtype, kernel, criterion, data_blksz=2048,
+             opt_blksz=512, device="cuda:0", incore=True,
+             optim="superadmm", **kwargs):
+\end{lstlisting}
+注意函数签名里的默认值（\fn{opt_blksz=512}、\fn{incore=True}）和 CLI 默认值（\fn{--blksz 2048}、\fn{--incore auto}）不同：生产运行总是通过 \src{experiments.py} 传入显式参数，走不到这里的函数签名默认值。下面按代码行段展开。
+
+\subsection{基础字段、随机种子与数据放置（第 47--62 行）}
+\begin{lstlisting}
+self.device = torch.device(device)
+self.dtype = dtype
+self.criterion = criterion
+self.c = criterion.c
+self.kernel = kernel
+self.n_train = x.size(0)
+self.n_target = 1 if y.dim() == 1 else y.size(1)
+self.data_blksz = data_blksz
+self.opt_blksz = opt_blksz
+self.precision_schedule = kwargs.get("precision_schedule", "bf16")
+seed = int(kwargs.get("seed", 42))
+random.seed(seed)
+if incore == "auto":
+    incore = True
+self.x = x.to(self.device) if incore else x
+self.y = y.to(self.device) if incore or kwargs.get("labels_incore", False) else y
+\end{lstlisting}
+\begin{itemize}
+  \item \fn{self.n_target} 的确定规则：如果传入的 \fn{y} 是一维张量（\fn{y.dim() == 1}）就算单目标 \fn{n_target=1}；如果是二维 \fn{(N, m)} 就取列数 \fn{m}。在 \src{task.py} 里，所有回归和单分类的 \fn{y} 都被 \fn{.unsqueeze(1)} 成了二维 \fn{(N, 1)}，CIFAR 的 one-hot 标签则是 \fn{(N, 10)}。
+  \item \fn{random.seed(seed)} 设置的是 \textbf{Python 标准库的全局 \fn{random} 模块种子}！这直接决定了后面 \fn{random.choices} 抽块的序列。在 \src{experiments.py:32-34} 里还会把 \fn{np.random.seed} 和 \fn{torch.manual_seed} 也固定成同一个种子；但如果用户自己在 Python 里直接实例化 \fn{Joker}，构造器内部也会一并重置全局 Python \fn{random} 种子。
+  \item 在基类 \fn{Joker} 里，如果收到 \fn{incore == "auto"}，直接保守地按 \fn{True} 处理（第 59--60 行）——\textbf{基类不做自动内存大小检测}，真正的自动检测只在子类 \fn{InexactJoker} 里做（\fn{InexactJoker} 会在调用 \fn{super().__init__} 之前把 \fn{"auto"} 解析成布尔值）。
+  \item \fn{self.x} 和 \fn{self.y}：当 \fn{incore=False} 时，\fn{self.x} 保留在原 CPU 设备上；\fn{self.y} 只有在 \fn{incore=True} 或额外传了 \fn{labels_incore=True} 时才放到 GPU。\fn{InexactJoker} 在 out-of-core 时会传 \fn{labels_incore=True}。
+\end{itemize}
+
+\subsection{Flash 资格判定与物理洗牌（第 63--82 行）}
+\begin{lstlisting}
+backend = kwargs.get("kernel_backend", "auto")
+flash_eligible = (
+    type(self) is Joker
+    and self.x.is_cuda
+    and dtype == torch.float32
+    and isinstance(kernel, (KeRBF, KeMatern12, KeStudenT, KeArcCos))
+)
+use_flash = backend == "flash" or (backend == "auto" and flash_eligible)
+if use_flash and not flash_eligible:
+    raise ValueError("Flash exact backend requires in-core FP32 CUDA data and a dot-product kernel")
+\end{lstlisting}
+第 65 行用 \texttt{type(self) is Joker} 而不用 \texttt{isinstance(self, Joker)}，是为了只让精确模型类本体开启 Flash 后端，阻止子类 \fn{InexactJoker} 因继承关系误入精确核路径（RFF 使用 \fn{ChunkedRFFBackend}）。
+
+接着 \texttt{if kwargs.get("physical\_\allowbreak{}shuffle", use\_\allowbreak{}flash):}：默认是否物理洗牌取决于 \fn{use_flash}（Flash 开就默认洗牌，KeOps/dense 默认不洗；用户可用 \texttt{physical\_\allowbreak{}shuffle=True/False} 覆盖）。洗牌用独立的 \texttt{torch.\allowbreak{}Generator(device=self.\allowbreak{}x.\allowbreak{}device)}（第 74 行），设置种子后生成 \texttt{torch.randperm(self.n\_\allowbreak{}train, ...)}——用独立 Generator 而不直接调全局 \fn{torch.randperm} 的好处是：这次重排不会消耗全局 PyTorch RNG 的状态，不会影响后面模型里基于全局 torch 随机数生成的张量（比如 RFF 采样时调用的 \fn{torch.randn} 种子流）。重排后立刻 \fn{.contiguous()} 保证内存行连续。随后第 81--82 行建立两套分块对象：
+\begin{itemize}
+  \item \texttt{self.opt\_\allowbreak{}blocks = data\_\allowbreak{}to\_\allowbreak{}blocks(..., opt\_\allowbreak{}blksz, "optim")}：优化用的块（用于随机抽样，返回 \fn{OptimizationBlocks}）；
+  \item \texttt{self.data\_\allowbreak{}blocks = data\_\allowbreak{}to\_\allowbreak{}blocks(..., data\_\allowbreak{}blksz, "normal")}：顺序评估/非 Flash 更新用的块（返回 \fn{NormalBlocks}）。
+\end{itemize}
+物理洗牌是在分块\textbf{之前}做的，所以每个块对象里存的 \fn{start_ind} 对应的是已经洗好顺序后的连续区间。
+
+\subsection{\fn{alpha/beta} 初始化与 Flash 后端实例化（第 83--123 行）}
+非 LogLoss 时 \fn{self.alpha} 是全零矩阵 \fn{(N, m)}；LogLoss 时（第 83--90 行）：
+\begin{lstlisting}
+lower = float(criterion.box_lower)
+upper = float(criterion.box_upper)
+initial = min(upper, max(lower, criterion.c / max(self.n_train, 1)))
+self.alpha = torch.full((self.n_train, self.n_target), initial, dtype=dtype, device=self.device)
+self.alpha.mul_(self.y.to(device=self.device, dtype=dtype))
+\end{lstlisting}
+这里先算标量 \fn{initial} $= \clamp(c / N, lower, upper)$，填满 $(N, m)$ 后再乘以 \fn{self.y}（标签 $y_i \in \{-1, +1\}$ 或 CIFAR 的 $\pm 1$）——这样每个样本的 $t_i = \alpha_i y_i = \text{initial} > 0$，落在 LogLoss 要求的正区间 $[\varepsilon, c_\varepsilon]$ 内（对正负样本分别给正或负的 $\alpha$，使得 \fn{alpha * y} 都为正）。\fn{self.beta} 统一先建全零矩阵（第 95 行）。
+
+如果 \fn{use_flash} 为真（第 96--116 行）：把字符串 \fn{storage_dtype}（如 \fn{"bf16"}）映射为 \fn{torch.bfloat16} 等 dtype（注意 \fn{"tf32"} 和 \fn{"fp32"} 都映射到 \fn{torch.float32}，两者区别由 \fn{allow_tf32} 参数决定！），然后构造 \texttt{FlashDotKernelBackend} 并调 \texttt{.init\_\allowbreak{}training(self.x)} 替换 \fn{self.kernel}。其中 \texttt{prepare\_\allowbreak{}fp32=self.precision\_\allowbreak{}schedule != "bf16"} 传入布尔值（前面已指出它在 \fn{__init__} 阶段因 \fn{x_fp32=None} 实际不会分配）。
+
+随后第 117--120 行处理 LogLoss 的非零初始 \fn{alpha}：因为非零 $\alpha$ 意味着初始 $\beta = \Kmat \alpha \ne 0$，所以遍历 \fn{self.data_blocks}，对每块调 \texttt{self.\_\allowbreak{}update\_\allowbreak{}beta(torch.zeros\_\allowbreak{}like(alpha\_\allowbreak{}block), alpha\_\allowbreak{}block, block)}——把 \fn{old_alpha} 传全零、\fn{new_alpha} 传当前 $\alpha$，于是 \fn{delta} 就等于 \fn{alpha_block}，用增量更新公式把 \fn{self.beta} 从零精确累加到了 $K\alpha$。单测 \texttt{test\_\allowbreak{}exact\_\allowbreak{}model\_\allowbreak{}state\_\allowbreak{}update\_\allowbreak{}and\_\allowbreak{}log\_\allowbreak{}initialization} 专门在 FP64 CPU 上验证了这一点（误差在 $10^{-9}$ 内）。
+
+第 121--125 行设置支持向量阈值 \fn{self.sv_tol}：默认 LogLoss 取 \texttt{float(criterion.eps)}（因为 LogLoss 的 $\alpha$ 有非零下界 \fn{eps}，小于这个值的对偶系数贡献接近 0），其他损失默认取 \fn{0.0}（即严格非零的都是支持向量——这也是为什么 RBF 这类非紧支撑核在实测中 \fn{n_sv} 常常等于全部样本数 $N$）。同时初始化 \texttt{self.\_\allowbreak{}sv\_\allowbreak{}cache = None}、\texttt{self.n\_\allowbreak{}sv = self.n\_\allowbreak{}train}、\texttt{self.pred\_\allowbreak{}fcn = self.\_\allowbreak{}eval\_\allowbreak{}fcn}。
+
+\subsection{\fn{opt_keys} 白名单与优化器构造（第 127--142 行）}
+外层 \fn{Joker} 收到 \src{run_config.py} 传来的 \fn{model_kwargs} 后，并不是把所有 kwargs 一股脑塞给优化器，而是用白名单 \fn{opt_keys}（第 127--132 行）筛选出 19 个键：
+\begin{lstlisting}
+opt_keys = (
+    "admm_max_iter", "alpha", "kkt_tol", "eps_abs", "eps_rel",
+    "cg_tol", "cg_max_iter", "cg_steps", "window", "collect_stats",
+    "stop_mode", "eps_target", "rbound", "rho0", "sigma", "guard",
+    "use_graph", "compile_pcg", "admm_verbose",
+)
+\end{lstlisting}
+其中 \fn{admm_verbose} 在传入优化器前改名为 \fn{verbose}（第 134--135 行）；并强制加上 \texttt{opt\_\allowbreak{}kw["main\_\allowbreak{}block\_\allowbreak{}size"] = opt\_\allowbreak{}blksz}（第 136 行）——这保证了主块尺寸会被传给求解器用于 Graph/Cholesky 路由。如果用户传了 \fn{box_mode}、\texttt{max\_\allowbreak{}trust\_\allowbreak{}region\_\allowbreak{}size} 等旧参数，它们不在 \fn{opt_keys} 中，自然不会传下去。最后调 \texttt{make\_\allowbreak{}optimizer(optim, **opt\_\allowbreak{}kw)} 并打印四行配置摘要（除非传了 \fn{quiet=True}）。
+
+\section{核块获取、预测与支持向量筛选}
+\subsection{\fn{gram}、\fn{kgrad}、\fn{gram_and_grad}（第 144--163 行）}
+\begin{lstlisting}
+@torch.no_grad()
+def gram(self, block):
+    if isinstance(self.kernel, FlashDotKernelBackend):
+        return self.kernel.dense_block(block.start_ind, block.start_ind + block.blk_size)
+    data = block.data.to(self.device, dtype=self.dtype)
+    return KernelMatvecOperator(self.kernel.kernel_matvec, data, kernel=self.kernel)
+
+@torch.no_grad()
+def kgrad(self, block):
+    return self.beta.narrow(0, block.start_ind, block.blk_size)
+\end{lstlisting}
+这些方法都带 \fn{@torch.no_grad()} 装饰器，禁止 PyTorch 建立 autograd 计算图和保存反向传播中间量。外层优化手算目标梯度与 Hessian，开启 autograd 只会额外占用保存中间激活的显存。
+
+注意非 Flash 模式下 \fn{gram} 返回的不是 Tensor，而是 \texttt{KernelMatvecOperator}（包装了 \fn{kernel_matvec} 的可调用对象）；这个对象进入 \fn{minimize} 后会被 \fn{_materialize_gram} 调 \fn{.dense()} 变成真实矩阵（详见第 \ref{ch:optimizer} 章）。而 \fn{kgrad} 返回的是 \texttt{self.beta.narrow(0, start, blk\_\allowbreak{}size)} 的视图——修改该视图会直接改动 \fn{self.beta}，而后续代码只做减法生成新张量，未原地改写它。
+
+\subsection{\fn{predict}、\fn{predict_blk}、\fn{_gather_sv}、\fn{_eval_fcn}（第 165--196, 306--328 行）}
+精确模型预测有三个相互配合的小函数：
+\begin{itemize}
+  \item \fn{_pred_coef()} 返回 \texttt{getattr(self, "\_\allowbreak{}pred\_\allowbreak{}coef", ...)}——准确说是 \texttt{getattr(self, "avg\_\allowbreak{}alpha", self.alpha)}（第 307 行）：如果跑过 \fn{fit}，存在平均后的 \fn{avg_alpha} 就用它做预测；否则用原始 \fn{self.alpha}。
+  \item \fn{_gather_sv()}（第 310--321 行）：对 \fn{coef} 按行取绝对值的最大值（第 1 维 \fn{dim=1} 求 \fn{amax}，得到每个样本在全部 $m$ 个目标列里最大的系数幅度）得到 \fn{magnitude}；掩码 \texttt{mask = magnitude > self.sv\_\allowbreak{}tol}；统计 \texttt{n\_\allowbreak{}sv = int(mask.sum().item())} 存入 \fn{self.n_sv}。若 \fn{n_sv == 0} 返回 \fn{(None, None)}；否则用 \texttt{mask.nonzero(as\_\allowbreak{}tuple=False).view(-1)} 取出非零下标 \fn{indices}，用 \fn{index_select} 从 \fn{self.x} 和 \fn{coef} 中挑出支持向量数据 \fn{x_sv} 和对应系数 \fn{alpha_sv}（支持向量系数是 \fn{alpha_sv}，维度 $(n_{\text{sv}}, m)$）。
+  \item \fn{_eval_fcn(x)}（第 324--328 行）：优先复用 \fn{self._sv_cache}，没有缓存才重新 \fn{_gather_sv()}；若无支持向量直接返回全零预测矩阵；否则返回 \texttt{self.kernel.kernel\_\allowbreak{}matvec(x, x\_\allowbreak{}sv, alpha\_\allowbreak{}sv)}（即 $k(x, X_{\text{sv}}) \alpha_{\text{sv}}$）。
+  \item 缓存的生命周期管理在 \fn{predict_blk}（第 179--196 行）：当非 Flash 且 \texttt{type(self) is Joker} 时，进入预测循环前调一次 \fn{self._gather_sv()} 存到 \fn{self._sv_cache}，用 \fn{try ... finally} 保证即使预测中途抛异常也会把 \fn{self._sv_cache} 清空回 \fn{None}——避免后续训练改变了 $\alpha$ 却错误地用过期缓存的 \fn{x_sv, alpha_sv} 来预测！这是防止缓存失效 bug 的干净写法。
+  \item Flash 路径在 \fn{predict} 和 \fn{predict_blk} 里都直接 \texttt{return self.pred\_\allowbreak{}fcn(x)}（\fn{self.pred_fcn} 就是 \fn{_eval_fcn}）——不在外层按 \fn{data_blksz} 切块循环，而是把整批 \fn{x}（已拷到 GPU）一次性交给 Flash \fn{kernel_matvec}，由 Flash 内部的 Triton tile 循环和 \fn{auto_split} 去分块！所以如果查询集 \fn{x} 非常大，显存里需要装得下 \fn{x} 和输出（训练集 \fn{x_sv} 也只有支持向量行）。
+\end{itemize}
+
+\section{\fn{fit} 主循环与日志/验证机制}
+\subsection{签名兼容参数与初始状态（第 199--226 行）}
+\label{sec:fit-args-compat}
+\fn{fit} 的完整签名包含几个继承自 \src{joker-paper} 接口的兼容参数：\texttt{max\_\allowbreak{}region\_\allowbreak{}size=1024.0, region\_\allowbreak{}shrink\_\allowbreak{}freq=1000, region\_\allowbreak{}shrink\_\allowbreak{}rate=0.5}。这三个参数在 \fn{fit} 函数体中\textbf{均未被使用}，也从不传给 \fn{_fit_one_block} 或 \fn{optim.minimize}（只传了 \texttt{max\_\allowbreak{}iter=max\_\allowbreak{}iter\_\allowbreak{}subprob}，见第 410 行）。保留它们是为了兼容按原签名传入的位置参数调用方式——单测 \texttt{test\_\allowbreak{}legacy\_\allowbreak{}fit\_\allowbreak{}arguments\_\allowbreak{}match\_\allowbreak{}clean\_\allowbreak{}call} 传了 6 个位置参数 \texttt{model.\allowbreak{}fit(3, 2, 16.\allowbreak{}0, 1000, 0.\allowbreak{}5, "cyclic", .\allowbreak{}.\allowbreak{}.\allowbreak{})}，验证结果与干净调用 \fn{rtol=0, atol=0} 完全一致；另一个单测 \texttt{test\_\allowbreak{}fit\_\allowbreak{}does\_\allowbreak{}not\_\allowbreak{}forward\_\allowbreak{}trust\_\allowbreak{}region\_\allowbreak{}arguments} 用 monkeypatch 间谍函数确认 \fn{minimize} 收到的 kwargs 里没有 \fn{max_region_size}。
+
+\fn{fit} 开始时做三件事：
+\begin{itemize}
+  \item \texttt{self.avg\_\allowbreak{}alpha = self.alpha.clone()}、\texttt{self.avg\_\allowbreak{}beta = self.beta.clone()}（用 \fn{clone} 分配独立存储，避免滑动平均缓冲与 \fn{self.alpha} 共享内存被同步改写）；
+  \item 若传了 \fn{val_x, val_y} 则调 \texttt{self.\_\allowbreak{}make\_\allowbreak{}validation\_\allowbreak{}blocks(val\_\allowbreak{}x, val\_\allowbreak{}y)} 预先构造验证块（基类版本把它们拷到 GPU；\fn{InexactJoker} 覆写成保留原设备），否则 \fn{val_blk = None}；
+  \item 计算 \texttt{warm\_\allowbreak{}iters = max\_\allowbreak{}iter // 2} 和 \texttt{switch\_\allowbreak{}iters = max\_\allowbreak{}iter * 85 // 100}（代码变量名为 \fn{switch_iter}），初始化 \texttt{self.fit\_\allowbreak{}history = []}、\fn{self._prof} 初始化为字典（键 \fn{"n"}、初值 0），记录 \texttt{start\_\allowbreak{}time = time.perf\_\allowbreak{}counter()}。
+\end{itemize}
+
+\subsection{主循环每一步做什么（第 227--275 行）}
+\begin{lstlisting}
+for e in progress:                                  # e = 0, 1, ..., max_iter-1
+    if (e == switch_iter
+        and self.precision_schedule in ("bf16_tf32", "bf16_fp32")
+        and isinstance(self.kernel, FlashDotKernelBackend)):
+        self.kernel.switch_precision(
+            torch.float32, allow_tf32=self.precision_schedule == "bf16_tf32")
+
+    self._fit_one_block(blk_strategy, max_iter_subprob)
+    if e >= warm_iters:
+        t = 1.0 / (e - warm_iters + 1)
+        self.avg_alpha.mul_(1.0 - t).add_(self.alpha, alpha=t)
+        self.avg_beta.mul_(1.0 - t).add_(self.beta, alpha=t)
+    else:
+        self.avg_alpha.copy_(self.alpha)
+        self.avg_beta.copy_(self.beta)
+    if verbose_freq > 0 and (e + 1) % verbose_freq == 0:
+        ...                                         # 同步、验证、记录字典
+self._sync()
+self.fit_time = time.perf_counter() - start_time
+return self
+\end{lstlisting}
+
+滑动平均（第 237--243 行）用常数内存递推实现后半程的等权平均。当 \fn{e == warm_iters} 时 \fn{t = 1}，\texttt{avg\_alpha} 被赋为当前 \fn{alpha}（平均序列第 1 项）；下一项 \fn{t = 1/2} 得到 $0.5\alpha_1 + 0.5\alpha_2$；再下一项 \fn{t = 1/3} 得到 $\frac23(0.5\alpha_1+0.5\alpha_2)+\frac13\alpha_3 = \frac13(\alpha_1+\alpha_2+\alpha_3)$。依此类推，递推式精确维护最近 $k$ 个后半程迭代点的算术平均，无需保存历史序列（即 Polyak--Ruppert 后半程平均，用于平滑随机块坐标下降在最优值附近的波动）。\fn{e < warm_iters} 的前半程中 \fn{avg_alpha} 只是同步拷贝当前 \fn{alpha}。
+
+关于日志与验证段（第 244--272 行）的细节：
+\begin{itemize}
+  \item 触发条件是 \fn{verbose_freq > 0} 且 \fn{(e + 1)} 对 \fn{verbose_freq} 取模为 0。若传 \fn{verbose_freq=0} 则完全不进入日志段（MSD 正式基准常传 \fn{--verbose_freq 0} 来避免周期验证干扰纯训练速度测量）。
+  \item 进入后第一件事是 \fn{self._sync()}（\texttt{torch.\allowbreak{}cuda.\allowbreak{}synchronize(self.\allowbreak{}device)}），确保计时起点之前的 GPU 训练任务全部做完。
+  \item 若 \fn{val_blk} 非空，调 \texttt{self.validation(val\_\allowbreak{}blk, metric)} 得到 \fn{(loss, val_metric)}；其中 \fn{loss} 存成字符串 \texttt{f"\{loss:.6f\}"}（6 位小数），\fn{val_metric} 各值存成 \texttt{f"\{v:.6g\}"}（6 位有效数字字符串，注意写入 \fn{fit_history} 的是格式化后的字符串而非浮点数！）。
+  \item 随后统计 \fn{n_sv}（用 \fn{_pred_coef()} 即平均 $\alpha$ 的绝对值行最大值是否超过 \fn{sv_tol}），以及 \texttt{amax = alpha.\allowbreak{}abs().\allowbreak{}max()}、\texttt{bmax = beta.\allowbreak{}abs().\allowbreak{}max()}（都是浮点科学计数字符串）和 \fn{finite} 为 \texttt{torch.\allowbreak{}isfinite(alpha).\allowbreak{}all()} 与 \texttt{torch.\allowbreak{}isfinite(beta).\allowbreak{}all()} 逻辑与结果的 0/1 整数（0 或 1 整数）。这里每次日志会做几次 \fn{.item()} 同步，但因为几千步才一次，成本极小。
+  \item 若 \texttt{verbose\_\allowbreak{}primal\_\allowbreak{}dual=True}，调 \texttt{self.eval\_\allowbreak{}primal\_\allowbreak{}dual()} 加入 \fn{obj_p, obj_d, gap}。
+  \item 最终追加到 \fn{fit_history} 的字典含：\fn{iter}（等于 \fn{e+1}，从 1 开始计数）、\fn{time}（从 fit 开始累计总秒数）、\fn{train_time}（\texttt{now - start\_\allowbreak{}time - eval\_\allowbreak{}time\_\allowbreak{}total}，扣除了所有累计验证日志时间）、\fn{eval_time}（累计验证日志耗时）。
+  \item 循环结束后做一次 \fn{self._sync()} 再记录 \fn{self.fit_time}——所以 \fn{self.fit_time} 是包含最后一次全量 GPU 同步的内部训练耗时，与 \src{experiments.py} 里包在外面的 \fn{fit_wall_s} 非常接近但略有差异（实测 MSD Huber 分别为 $41.4356$ s 和 $41.4360$ s）。
+\end{itemize}
+
+\subsection{\fn{validation} 与 \fn{eval_primal_dual}（第 277--304 行）}
+\fn{validation}（第 283--290 行）调 \texttt{predict\_\allowbreak{}blk(val\_\allowbreak{}blk)} 得到验证预测，取出验证标签并确保二维，用 \texttt{self.criterion.primal\_\allowbreak{}obj(prediction, target)} 计算原始损失总和，再除以 \texttt{val\_\allowbreak{}blk.data\_\allowbreak{}num * self.c}（除以 $c = 1/\lambda$ 是为了换算回以 $\lambda$ 为系数的论文归一化损失尺度：因为原始代码损失里乘了 $c$，除掉 $c$ 和样本数后变成每样本平均正则前损失）。
+
+\texttt{Joker.eval\_\allowbreak{}primal\_\allowbreak{}dual}（第 293--304 行）按 \fn{self.data_blocks} 分块遍历全量训练集：对每块计算 \texttt{primal += criterion.primal\_\allowbreak{}obj(self.beta[sl], label)} 和 \texttt{dual += criterion(self.\allowbreak{}alpha[sl], label).\allowbreak{}sum()}。最后正则项只用一行 \texttt{regularization = 0.\allowbreak{}5 * (self.\allowbreak{}alpha * self.\allowbreak{}beta).\allowbreak{}sum()}——这就是 $\frac12 \alpha^\top \Kmat \alpha$（因为 $\beta = \Kmat\alpha$），根本不需要再算一次核矩阵！返回前各自调用 \fn{.item()} 转成 Python 浮点数，其中 \texttt{dual = -(dual + regularization)}（取负号变成可比较的最大化目标值，因此弱对偶表现为 \fn{primal >= dual}）。
+
+\section{状态更新与单块迭代的精确代码}
+\subsection{\fn{_update_beta}、\fn{_update_model}、\fn{_sample_block}（第 330--370 行）}
+\label{sec:blk-sampling-code}
+三个核心小方法逐行看：
+\begin{itemize}
+  \item \texttt{\_\allowbreak{}update\_\allowbreak{}beta(self, old\_\allowbreak{}alpha, new\_\allowbreak{}alpha, block)}（第 335--350 行）：先算 \texttt{delta = new\_\allowbreak{}alpha - old\_\allowbreak{}alpha}（新分配的张量）。若 Flash 后端，调 \texttt{self.kernel.block\_\allowbreak{}update(start, start+blk\_\allowbreak{}size, delta)} 返回 $K_{:,B}\Delta$ 后 \texttt{self.beta.add\_\allowbreak{}(update)}（原位加）并 \fn{return}；否则把块数据 \fn{data} 移到 \fn{self.device/dtype}，若 \fn{self.x} 与 \fn{data} 同设备同精度直接一次 \fn{kernel_matvec} 加回；否则遍历 \fn{self.data_blocks} 把每个 \fn{xb} 拷到目标设备分块计算并写入 \fn{self.beta[sl]}。
+  \item \texttt{\_\allowbreak{}update\_\allowbreak{}model(self, new\_\allowbreak{}alpha, block)}（第 353--357 行）：先 \texttt{sl = slice(block.start\_\allowbreak{}ind, block.start\_\allowbreak{}ind + block.blk\_\allowbreak{}size)}，\texttt{old\_\allowbreak{}alpha = self.alpha[sl]}（Python 切片视图，此刻指向原数据），调 \texttt{\_\allowbreak{}update\_\allowbreak{}beta(old\_\allowbreak{}alpha, new\_\allowbreak{}alpha, block)}——在 \fn{_update_beta} 返回后才执行 \texttt{self.alpha[sl].copy\_\allowbreak{}(new\_\allowbreak{}alpha)}。因为 \fn{delta} 在 \fn{_update_beta} 第一行就已经算成了独立的新张量，所以即使后面覆盖了 \fn{self.alpha[sl]} 也不会影响本次 delta。
+  \item \texttt{\_\allowbreak{}sample\_\allowbreak{}block(self, blk\_\allowbreak{}strategy)}（第 359--364 行）：\fn{"random"} 走 \texttt{self.opt\_\allowbreak{}blocks.random\_\allowbreak{}pick()}；\fn{"cyclic"} 或 \fn{"cylic"}（兼容旧代码的拼写错误）走 \texttt{self.opt\_\allowbreak{}blocks.next()}；其他字符串抛 \texttt{NotImplementedError}。
+  \item \fn{_next_opt_block} 在基类直接返回 \fn{_sample_block}，\fn{_release_opt_block} 在基类是空操作 \fn{pass}——这两个钩子方法专门留给 \fn{InexactJoker} 在 out-of-core 时插入预取队列和缓冲区释放逻辑（典型的模板方法/钩子设计）。
+\end{itemize}
+
+\begin{caveatbox}[选块策略中一个只有读源码才发现的细节：\fn{cyclic} 的 shuffle 实际没生效]
+看 \src{src/data/blk.py:56-76}：\texttt{NormalBlocks.shuffle()} 打乱的是 \fn{self.index_list}，而 \fn{__iter__} 遍历的是 \fn{self.index_list}；但 \fn{next()} 方法写的是：
+\begin{lstlisting}
+self.cylic_idx = (self.cylic_idx + 1) % self.num_blocks
+if self.cylic_idx == 0:
+    self.shuffle()
+return self[self.cylic_idx]
+\end{lstlisting}
+而 \fn{self[idx]}（即 \fn{__getitem__}）返回的是 \texttt{self.block\_\allowbreak{}list[idx]}，\textbf{并没有查 \texttt{self.index\_\allowbreak{}list[idx]}}！因此 \fn{next()} 实际按固定顺序 $0, 1, 2, \dots$ 返回块：虽然绕回 0 时调用了 \fn{shuffle()}，但打乱的是未被读取的 \fn{index_list}。正式实验均使用默认 \texttt{blk\_strategy="random"}（有放回随机抽样），不经过这一 \fn{cyclic} 分支；\fn{cyclic} 在此代码中的实际行为是固定顺序循环，而非打乱后的不放回抽块。
+\end{caveatbox}
+
+\subsection{\fn{_fit_one_block}（第 372--428 行）}
+完整函数体我们在第 \ref{ch:infra} 章图 \ref{fig:four-stages} 已经拆解过逻辑，这里强调几个纯代码层面的细节：
+\begin{itemize}
+  \item \texttt{alpha = self.alpha[sl]} 只是只读视图传给 \fn{minimize} 当 \fn{alpha_init}。求解器内部 \fn{alpha = alpha_init} 后更新用的是 \texttt{alpha = torch.\allowbreak{}where(.\allowbreak{}.\allowbreak{}.\allowbreak{})} 生成新张量（不是 \fn{alpha.copy_} 原地改 \fn{alpha_init}！见 \src{optim/admm.py:138}）这一非原地语义是正确性前提：求解过程中 \fn{K_grad_rest} 与 \fn{Y} 都依赖起点 $\alpha$。若求解途中原地改写 \fn{self.alpha[sl]}，\fn{alpha_init} 的值就会随之改变。求解器保持输入不变，返回新张量后才由 \fn{_update_model} 统一提交。
+  \item 四个分段计时器（第 379--426 行）的逻辑完全重复 4 次：若 \fn{timers} 非 \fn{None}，段前创建 \fn{start_event}（\fn{enable_timing=True}）并 record 到当前流，段后创建 \fn{end_event} 并 record，把 \texttt{(start\_\allowbreak{}event, end\_\allowbreak{}event)} 元组 append 到 \fn{timers[label]} 列表。真正的毫秒值不在训练时调用 \fn{elapsed_time}，而是留到 benchmark 脚本循环结束后统一调 \texttt{start.elapsed\_\allowbreak{}time(end)}——这样计时循环内只往流里插事件标记，连计算事件时间差的 CPU 操作都不放在循环里。
+  \item \texttt{self.\_\allowbreak{}prof["n"] += 1} 只是累加一个计数器；\texttt{self.\_\allowbreak{}release\_\allowbreak{}opt\_\allowbreak{}block(block)} 在每次块迭代末尾调用（无论 incore 还是 out-of-core，基类是空操作，子类检查 \texttt{isinstance(block, PrefetchBatch)} 后才释放槽位）。
+\end{itemize}
+
+\section{\fn{InexactJoker}：近似模型的构造与全部覆写方法}
+
+\subsection{\fn{InexactJoker.__init__}（第 432--496 行）}
+先看它与基类签名差异：默认 \texttt{data\_\allowbreak{}blksz=8192, opt\_\allowbreak{}blksz=1024}，多出必选参数 \fn{n_features}（RFF 特征数 $M$）和 \fn{feature_type="rff"}（\fn{"rff"} 或 \fn{"fastfood"}）。
+
+构造顺序是理解它的关键（不能颠倒）：
+\begin{enumerate}
+  \item \textbf{先解析 \fn{incore}}（第 447--454 行）：从 \fn{kwargs} 里 \texttt{pop("incore", "auto")} 弹出来；若是 \fn{"auto"} 调 \fn{_auto_incore} 计算真实布尔值。若 \texttt{not incore and not x.is\_\allowbreak{}cuda}（数据在 CPU 且确定 out-of-core）：如果用户强制 \texttt{physical\_\allowbreak{}shuffle=True} 直接抛 \fn{ValueError}，否则设 \texttt{kwargs["labels\_\allowbreak{}incore"] = True}（保证标签上 GPU）。把 \texttt{self.\allowbreak{}incore = bool(incore)} 存好。
+  \item \textbf{初始化预取属性}（第 455--459 行）：记录 \fn{prefetch_mode}（默认 \fn{"async"}）、\fn{prefetch_profile}（默认 \fn{False}）、\fn{eval_blksz}（默认 4096），置 \texttt{self.\_\allowbreak{}train\_\allowbreak{}prefetcher = None} 和空队列 \texttt{self.\_\allowbreak{}prefetch\_\allowbreak{}queue = deque()}。注意这里只创建队列容器，真正的 \texttt{AsyncBlockPrefetcher} 要到 \fn{fit} 时才创建。
+  \item \textbf{调 \texttt{super().\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(...)}}（第 460--463 行）：传入已经解析成布尔的 \fn{incore}，执行基类的全部初始化（此时 \fn{self.x} 在 out-of-core 下保持 CPU，基类不会开 Flash，因为 \texttt{type(self) is Joker} 为假）。
+  \item \textbf{建立 RFF 后端或通用近似映射}（第 464--488 行）：
+    \begin{itemize}
+      \item 条件 \texttt{feature\_\allowbreak{}type == "rff" and dtype == torch.float32 and self.device.type == "cuda" and isinstance(kernel, (KeRBF, KeLaplace))} 满足时：创建 \texttt{self.rff\_\allowbreak{}backend = ChunkedRFFBackend(...)}，传入 \texttt{workspace\_\allowbreak{}rows=max(opt\_\allowbreak{}blksz, kwargs.get("eval\_\allowbreak{}blksz", 4096))}、\fn{m_chunk}（默认 16384）、\texttt{cache\_\allowbreak{}cap\_\allowbreak{}bytes=kwargs.get("psi\_\allowbreak{}cache\_\allowbreak{}cap\_\allowbreak{}mib", 1024) << 20}（注意左移 20 位即乘 $2^{20}$ 把 MiB 换算成字节）等。
+      \item 否则（比如 CPU 上跑 RFF smoke 测试、FP64 模式、或非 RBF/Laplace 的 Fastfood）：\fn{self.rff_backend} 保持 \fn{None}，走 \texttt{self.kernel.init\_\allowbreak{}inexact(x.size(1), n\_\allowbreak{}features, inexact\_\allowbreak{}type=feature\_\allowbreak{}type, device=device, dtype=dtype)} 在 \fn{kernel} 上设置 \fn{self.kernel.W} 或 \fn{fastfood} 与 \fn{apply_inexact_map}。
+    \end{itemize}
+  \item \textbf{重绑定 \fn{self.beta}}（第 489--495 行）：执行 \texttt{self.beta = torch.zeros((n\_\allowbreak{}features, self.n\_\allowbreak{}target), ...)}——\textbf{把基类刚建好的 $(N, m)$ \fn{beta} 覆盖掉}（旧的 $(N, m)$ 全零张量失去引用后被垃圾回收），从此 \fn{self.beta} 变成 $(M, m)$ 的 $\thv$！然后若损失是 LogLoss，同样用全零 \fn{old_alpha} 和初始 \fn{alpha[sl]} 调 \fn{self._update_beta} 预建初始 $\thv$（注意基类 \fn{__init__} 里的 LogLoss 预建循环带 \texttt{type(self) is Joker} 条件，所以不会在子类 \fn{super().__init__} 里提前用基类错误的维度逻辑执行一遍，而是留到这里子类自己做——这个 \texttt{type(self) is Joker} 判断正是为了不重复建错 $\beta$）。最后 \texttt{self.pred\_\allowbreak{}fcn = self.\_\allowbreak{}eval\_\allowbreak{}fcn}。
+\end{enumerate}
+
+\subsection{评估相关覆写（第 498--530, 588--597 行）}
+\begin{itemize}
+  \item \texttt{\_\allowbreak{}make\_\allowbreak{}validation\_\allowbreak{}blocks(val\_\allowbreak{}x, val\_\allowbreak{}y)}：直接 \texttt{data\_\allowbreak{}to\_\allowbreak{}blocks(val\_\allowbreak{}x, val\_\allowbreak{}y, self.eval\_\allowbreak{}blksz, "normal")}，不做设备转移，块大小用 \fn{eval_blksz} 而非基类的 \fn{data_blksz}。
+  \item \fn{predict(x, y=None)}：若 \fn{y is None} 建 \texttt{torch.\allowbreak{}empty((x.\allowbreak{}size(0), 0), .\allowbreak{}.\allowbreak{}.\allowbreak{})} 零列占位，然后 \texttt{return self.predict\_\allowbreak{}blk(data\_\allowbreak{}to\_\allowbreak{}blocks(x, y, self.eval\_\allowbreak{}blksz, "normal"))}。
+  \item \texttt{\_\allowbreak{}prediction\_\allowbreak{}batches(self, data\_\allowbreak{}blk)}（第 507--520 行）：是一个 Python 生成器（含 \fn{yield}）。取 \texttt{data\_\allowbreak{}store = data\_\allowbreak{}blk[0].data\_\allowbreak{}store}：若它在 CPU 且模型在 CUDA，则在 \texttt{with AsyncBlockPrefetcher(data\_\allowbreak{}store, data\_\allowbreak{}blk.block\_\allowbreak{}size, self.device, mode=self.prefetch\_\allowbreak{}mode) as prefetcher:} 里迭代 \texttt{prefetcher.iter\_\allowbreak{}batches(data\_\allowbreak{}blk)}，每次 \texttt{yield batch, self.\_\allowbreak{}eval\_\allowbreak{}fcn(batch.data)}；否则直接普通 \texttt{for block in data\_\allowbreak{}blk: yield block, self.\_\allowbreak{}eval\_\allowbreak{}fcn(block.data)}。
+    这里有个隐含假设：用 \texttt{data\_\allowbreak{}blk.block\_\allowbreak{}size}（即配置的名义 \fn{eval_blksz}，而非尾块实际的 \fn{blk_size}）作为预取器的最大槽位宽度——预取器缓冲槽位按 \fn{block_size} 分配，尾块 \fn{request.size} 更小也能装下（\fn{gpu[slot, :size]} 只切前 \fn{size} 行），完全兼容。
+  \item \fn{predict_blk}：预分配 GPU 上的 \texttt{prediction = torch.empty((data\_\allowbreak{}blk.data\_\allowbreak{}num, self.n\_\allowbreak{}target), ...)}，对每个流式产出的 \fn{(block, values)} 用 \texttt{prediction[sl].copy\_\allowbreak{}(values)} 写入对应行区间。注意若传入的 \fn{data_blk} 顺序是打乱的（默认 \fn{index_list} 未打乱是顺序的），这里用的是按 \fn{block.start_ind} 切片写回，所以即使块遍历顺序打乱，预测结果依然放回到正确的行位置！
+  \item \fn{feature(x)}（第 589--590 行）：仅非 Chunked 后端用到，返回 \texttt{self.kernel.apply\_\allowbreak{}inexact\_\allowbreak{}map(x)}。
+  \item \fn{_eval_fcn(x)}：把 \fn{x} 转成 \texttt{self.\allowbreak{}device, self.\allowbreak{}dtype}，若有 \fn{rff_backend} 调 \texttt{rff\_\allowbreak{}backend.forward(x, self.beta)}，否则算 \texttt{self.\allowbreak{}feature(x) @ self.\allowbreak{}beta}。
+\end{itemize}
+
+\subsection{训练相关覆写：\fn{fit} 的预取器生命周期与队列（第 532--570 行）}
+\texttt{InexactJoker.\allowbreak{}fit(self, *args, **kwargs)} 重写了基类 \fn{fit}：
+\begin{lstlisting}
+def fit(self, *args, **kwargs):
+    if not self.x.is_cuda and self.device.type == "cuda":
+        self._train_prefetcher = AsyncBlockPrefetcher(
+            self.x, self.opt_blksz, self.device,
+            mode=self.prefetch_mode, profile=self.prefetch_profile)
+    try:
+        return super().fit(*args, **kwargs)
+    finally:
+        if self._train_prefetcher is not None:
+            self._train_prefetcher.close()
+            self.prefetch_stats = {
+                **self._train_prefetcher.timing_ms(),
+                "cpu_staging_stall_s": self._train_prefetcher.cpu_staging_stall_s,
+            }
+            self._train_prefetcher = None
+            self._prefetch_queue.clear()
+\end{lstlisting}
+\fn{try ... finally} 保证训练正常结束或抛出异常（键盘中断、CUDA OOM、数值错误）时都会执行清理块：关闭预取器（回收后台 daemon 线程并同步 CUDA stream，避免残留的后台写操作破坏后续计算或测试），把 \fn{timing_ms()} 和 \texttt{cpu\_\allowbreak{}staging\_\allowbreak{}stall\_\allowbreak{}s} 汇总存进 \texttt{self.prefetch\_\allowbreak{}stats}（供 \src{experiments.py} 输出 JSON），最后把 \texttt{self.\_\allowbreak{}train\_\allowbreak{}prefetcher} 置回 \fn{None} 并清空队列。单测断言了训练结束后 \texttt{model.\_\allowbreak{}train\_\allowbreak{}prefetcher is None}。如果数据本来就在 GPU（incore），\texttt{self.\_\allowbreak{}train\_\allowbreak{}prefetcher} 保持 \fn{None}，也就不会写入 \texttt{self.prefetch\_\allowbreak{}stats}（所以 \src{experiments.py:127} 用 \texttt{getattr(model, "prefetch\_\allowbreak{}stats", None)} 安全读取）。
+
+\fn{_next_opt_block}、\fn{_release_opt_block} 的队列逻辑已在第 \ref{sec:ooc-infra} 节逐行推演；这里补充一个边界细节：如果用户传了 \texttt{blk\_\allowbreak{}strategy="cyclic"} 且数据在 out-of-core，预取队列每次调 \texttt{self.\_\allowbreak{}sample\_\allowbreak{}block(blk\_\allowbreak{}strategy)} 会提前调 \texttt{self.opt\_\allowbreak{}blocks.next()}（有内部游标副作用），但由于是严格按照 FIFO 顺序调用的，抽样游标序列与同步执行也保持一致。
+
+\subsection{\fn{gram}、\fn{kgrad}、\fn{_update_beta}、\fn{eval_primal_dual} 覆写（第 572--622 行）}
+\begin{lstlisting}
+@torch.no_grad()
+def gram(self, block):
+    data = block.data.to(self.device, dtype=self.dtype)
+    if self.rff_backend is not None:
+        self._rff_data = data
+        K_blk, self._rff_cross = self.rff_backend.forward_train(data, self.beta)
+        return K_blk
+    self._current_feat = self.feature(data)
+    return self._current_feat @ self._current_feat.T
+\end{lstlisting}
+注意三个实例属性的传递方式（子类状态在基类 \fn{_fit_one_block} 调用链中依次流转）：
+\begin{enumerate}
+  \item 基类 \fn{_fit_one_block} 第一段先调 \fn{self.gram(block)}：在这里计算 \fn{data}（若 \fn{block} 是 \fn{PrefetchBatch}，\fn{block.data} 已是 GPU 张量，\texttt{.\allowbreak{}to(self.\allowbreak{}device, dtype)} 无拷贝直接返回自身）；把 \fn{data} 存到 \fn{self._rff_data}（稍后给 \fn{_update_beta} 回退重投影时备用），调 \texttt{forward\_\allowbreak{}train(data, self.beta)} 同时算出 \fn{K_blk} 和 \fn{self._rff_cross}，把 \fn{self._rff_cross} 存好，返回 \fn{K_blk}。
+  \item 第二段基类调 \fn{self.kgrad(block)}：\fn{InexactJoker.kgrad} 直接返回上一步存好的 \fn{self._rff_cross}（忽略传入的 \fn{block} 参数）；基类再算 \texttt{K\_\allowbreak{}grad\_\allowbreak{}rest = \_\allowbreak{}rff\_\allowbreak{}cross - K\_\allowbreak{}blk @ alpha}。
+  \item 第四段基类调 \fn{_update_model} $\to$ \texttt{self.\_\allowbreak{}update\_\allowbreak{}beta(old\_\allowbreak{}alpha, new\_\allowbreak{}alpha, block)}：子类版本第 601 行先读 \texttt{data = getattr(self, "\_\allowbreak{}rff\_\allowbreak{}data", None)}（若存在则直接复用 \fn{gram} 阶段存下的同一个 GPU \fn{data} 张量，不用再次从 \fn{block.data} 取和转换）；若有 \fn{rff_backend} 就调 \texttt{update\_\allowbreak{}theta(self.beta, delta, x=data)}，随后把 \texttt{self.\_\allowbreak{}rff\_\allowbreak{}data = None} 清空；若非 Chunked 通用分支，才执行 \texttt{self.beta.add\_\allowbreak{}(self.feature(data).T @ delta)}（这里就要重算一次 \fn{feature(data)} 了）。
+\end{enumerate}
+
+最后 \texttt{InexactJoker.eval\_\allowbreak{}primal\_\allowbreak{}dual}（第 612--622 行）按 \fn{self.eval_blksz} 对 \fn{self.x, self.y} 重新构造 \fn{eval_blocks}（不复用 \fn{self.data_blocks}，因为后者的块宽可能是 \fn{data_blksz} 且我们希望按 \fn{eval_blksz} 流式评估），遍历 \texttt{\_\allowbreak{}prediction\_\allowbreak{}batches} 累加 \fn{primal} 和 \fn{dual}，正则项用 \texttt{0.\allowbreak{}5 * self.\allowbreak{}beta.\allowbreak{}square().\allowbreak{}sum()}，返回 \texttt{(primal + regularization).\allowbreak{}item(), (-(dual + regularization)).\allowbreak{}item()}。
+
+外层控制器的执行顺序到这里已经完整：\fn{gram} 与 \fn{kgrad} 产出 $\Kmat_{BB}$ 和 \fn{K_grad_rest} 后，求解器在第 \ref{ch:optimizer} 章展开；而在这些计算开始之前，\fn{block.data} 与 \fn{block.label} 必须先以正确的设备和张量视图形式就位——这正是下一章 \src{src/data/} 的职责。

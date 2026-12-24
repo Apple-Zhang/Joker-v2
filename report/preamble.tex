@@ -1,0 +1,153 @@
+\setCJKmainfont{Noto Serif CJK SC}
+\setCJKsansfont{Noto Sans CJK SC}
+\setCJKmonofont{Noto Sans Mono CJK SC}
+\setmainfont{lmroman10-regular.otf}[
+  BoldFont=lmroman10-bold.otf,
+  ItalicFont=lmroman12-italic.otf,
+  BoldItalicFont=lmroman10-bold.otf
+]
+
+\usepackage{amsmath,amssymb,mathtools,bm}
+\usepackage[a4paper,top=2.5cm,bottom=2.5cm,left=2.4cm,right=2.4cm,headsep=0.8cm]{geometry}
+\usepackage{graphicx,xcolor}
+\usepackage{booktabs,longtable,tabularx,multirow,array}
+\usepackage{listings,fancyvrb}
+\usepackage[most]{tcolorbox}
+\usepackage{enumitem}
+\usepackage{caption,subcaption}
+\usepackage{float}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{hyperref}
+\usepackage{cleveref}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,shapes.geometric,calc,fit,backgrounds}
+
+\definecolor{iclrpurple}{HTML}{5E35B1}
+\hypersetup{
+  colorlinks=true,
+  linkcolor=iclrpurple,
+  citecolor=green!40!black,
+  urlcolor=iclrpurple!85!black,
+  bookmarksnumbered=true,
+  pdftitle={Joker-v2 技术报告：模型、DW-ADMM、Triton 算子与 GPU Infra 实现},
+  pdfauthor={Joker-v2 Technical Report}
+}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\leftmark}
+\fancyhead[R]{\small\thepage}
+\renewcommand{\headrulewidth}{0.3pt}
+\setlength{\headheight}{15pt}
+
+\setlength{\emergencystretch}{4em}
+\renewcommand{\arraystretch}{1.25}
+\setlist{nosep,itemsep=2pt,topsep=3pt}
+\captionsetup{font=small,labelfont=bf}
+
+% 代码样式：纯 ASCII 代码片段，配合正文逐行中文讲解
+\lstdefinestyle{pycode}{
+  language=Python,
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{blue!65!black}\bfseries,
+  stringstyle=\color{orange!65!black},
+  commentstyle=\color{gray!70!black}\itshape,
+  numbers=left,
+  numberstyle=\tiny\color{gray!80!black},
+  numbersep=6pt,
+  frame=single,
+  rulecolor=\color{gray!40},
+  backgroundcolor=\color{gray!4},
+  breaklines=true,
+  breakatwhitespace=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  tabsize=4,
+  captionpos=b,
+  xleftmargin=1.6em,
+  framexleftmargin=1.2em,
+  aboveskip=0.8em,
+  belowskip=0.8em
+}
+\lstdefinestyle{tritoncode}{
+  style=pycode,
+  morekeywords={tl,triton,constexpr,float32,int32,program_id,arange,load,store,dot,sum,zeros,full,where,minimum,maximum,sqrt,static_range,trans,math,libdevice}
+}
+\lstdefinestyle{bashcode}{
+  style=pycode,
+  language=bash,
+  morekeywords={export,bash,uv,python,pytest,cd,CUDA_VISIBLE_DEVICES}
+}
+\lstset{style=pycode}
+
+% 方便正文中直接书写含下划线的标识符和路径；primitive \protected 确保写入 .toc/.aux 时不被提前展开
+\protected\def\fn#1{\texttt{\detokenize{#1}}}
+\protected\def\src#1{\nolinkurl{#1}}
+
+% 常用数学记号
+\newcommand{\Real}{\mathbb{R}}
+\newcommand{\Kmat}{\mathbf{K}}
+\newcommand{\Xmat}{\mathbf{X}}
+\newcommand{\Psimat}{\boldsymbol{\Psi}}
+\newcommand{\Wmat}{\mathbf{W}}
+\newcommand{\xv}{\mathbf{x}}
+\newcommand{\yv}{\mathbf{y}}
+\newcommand{\zv}{\mathbf{z}}
+\newcommand{\av}{\boldsymbol{\alpha}}
+\newcommand{\bv}{\boldsymbol{\beta}}
+\newcommand{\thv}{\boldsymbol{\theta}}
+\newcommand{\dv}{\boldsymbol{\delta}}
+\newcommand{\rv}{\mathbf{r}}
+\newcommand{\hv}{\mathbf{h}}
+\newcommand{\Yv}{\mathbf{Y}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\inner}[2]{\left\langle #1, #2 \right\rangle}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\clamp}{\operatorname{clamp}}
+\newcommand{\prox}{\operatorname{prox}}
+\newcommand{\cdiv}{\operatorname{cdiv}}
+
+% 三种教学提示框
+\newtcolorbox{gpuprimer}[1][背景注记]{enhanced, breakable, colback=blue!4, colframe=blue!45!black, boxrule=0.5pt, arc=2pt, title={#1}, fonttitle=\bfseries\small, coltitle=white, colbacktitle=blue!50!black}
+\newtcolorbox{shapebox}[1][Shape 与数值账目]{enhanced, breakable, colback=green!4, colframe=green!45!black, boxrule=0.5pt, arc=2pt, title={#1}, fonttitle=\bfseries\small, coltitle=white, colbacktitle=green!50!black}
+\newtcolorbox{caveatbox}[1][代码细节与常见误读]{enhanced, breakable, colback=orange!6, colframe=orange!65!black, boxrule=0.5pt, arc=2pt, title={#1}, fonttitle=\bfseries\small, coltitle=white, colbacktitle=orange!70!black}
+
+% 算法步骤框
+\newtcolorbox{algobox}[1]{enhanced, breakable, colback=gray!4, colframe=blue!35!black, boxrule=0.6pt, arc=1.5pt, title={#1}, fonttitle=\bfseries, coltitle=black, colbacktitle=blue!12}
+
+% 简化表格列定义
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+% 引用章节标签辅助
+\newcommand{\chapref}[1]{第~\ref{#1}~章}
+
+% 防止 PDF 书签在展开粗体/数学/代码宏时触发 #1 参数错误
+\pdfstringdefDisableCommands{%
+  \def\boldsymbol#1{#1}%
+  \def\mathbf#1{#1}%
+  \def\mathrm#1{#1}%
+  \def\mathit#1{#1}%
+  \def\texttt#1{#1}%
+  \def\av{alpha}%
+  \def\bv{beta}%
+  \def\thv{theta}%
+  \def\dv{delta}%
+  \def\rv{r}%
+  \def\hv{h}%
+  \def\Yv{Y}%
+  \def\Kmat{K}%
+  \def\Xmat{X}%
+  \def\Psimat{Psi}%
+  \def\Wmat{W}%
+  \def\xv{x}%
+  \def\yv{y}%
+  \def\zv{z}%
+  \def\Real{R}%
+  \def\fn#1{#1}%
+  \def\src#1{#1}%
+  \def\inner#1#2{(#1,#2)}%
+  \def\norm#1{|#1|}%
+}

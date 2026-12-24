@@ -1,0 +1,167 @@
+\chapter{核函数基类、核函数族与 KeOps 层：\fn{src/kernels/kernel.py}}
+\label{ch:kernel-base}
+
+拿到 \fn{block.data} 后，外层通过 \fn{self.gram} 和 \fn{self.kgrad} 请求核值。\src{src/kernels/kernel.py}（414 行）提供非 Flash 情况下的统一核接口：各核类的稠密公式、KeOps 符号矩阵向量积、物化矩阵的 PyTorch 回退，以及 RFF/Fastfood 的特征参数初始化。它还定义了轻量包装器 \texttt{KernelMatvecOperator} 与工厂函数 \fn{make_kernel}。
+
+\section{文件开头的兼容处理与距离矩阵工具}
+
+\subsection{Windows \fn{fcntl} 兼容补丁（第 7--12 行）}
+PyKeOps 内部会 \fn{import fcntl} 做文件锁（\fn{fcntl} 是 Unix 标准库模块，Windows 没有）。为了让代码在 Windows 上也能 import，这段代码在 \texttt{sys.\allowbreak{}platform == "win32"} 时往 \fn{sys.modules} 里塞了一个空的 \fn{_FakeFcntl} 类（定义 \texttt{LOCK\_\allowbreak{}EX=2, LOCK\_\allowbreak{}NB=4, LOCK\_\allowbreak{}UN=8} 和空的 \fn{flock} 方法）。Linux/macOS 下这段代码完全不执行。
+
+\subsection{\fn{_get_d2_matrix}、\fn{_gaussian}、\fn{_tstudent}（第 14--36 行）}
+计算欧氏距离的平方矩阵不用 \fn{torch.cdist}，而用内积展开恒等式：
+\[
+  \norm{\xv_i - \xv_j}_2^2 = \norm{\xv_i}^2 + \norm{\xv_j}^2 - 2 \xv_i^\top \xv_j.
+\]
+对应代码（\src{kernel.py:14-23}）：
+\begin{lstlisting}
+def _get_d2_matrix(x: torch.Tensor, y: torch.Tensor):
+    d2x = (x*x).sum(dim=1)
+    d2y = (y*y).sum(dim=1)
+    d2 = d2x.unsqueeze_(1) + d2y.unsqueeze_(0)
+    d2.addmm_(x, y.t(), beta=1, alpha=-2)
+    d2.clamp_min_(0)
+    if x is y:
+        d2.diagonal().zero_()
+    return d2
+\end{lstlisting}
+
+逐行讲解这段代码的工程细节：
+\begin{itemize}
+  \item \texttt{d2x = (x*x).sum(dim=1)}：形状 $(n_x,)$；\fn{d2x.unsqueeze_(1)} 用带下划线 \fn{_} 的原位版本把它变成列向量 $(n_x, 1)$，\fn{d2y.unsqueeze_(0)} 把 \fn{d2y} 变成行向量 $(1, n_y)$，两者相加通过广播得到 $(n_x, n_y)$ 的 \fn{d2}（这步只分配了 \fn{d2} 一个新矩阵，\fn{d2x} 和 \fn{d2y} 都是向量级小内存）。
+  \item \texttt{d2.addmm\_\allowbreak{}(x, y.t(), beta=1, alpha=-2)}：这是 cuBLAS 级别的 GEMM 调用 \texttt{beta * d2 + alpha * (x @ y.\allowbreak{}T)}！因为 \fn{beta=1}，它直接在已存在的 \fn{d2} 矩阵上原位累加 $-2 x y^\top$，\textbf{不会另外分配一个 $x @ y^\top$ 的新矩阵再相加}（相比写 \texttt{d2 = d2 - 2 * (x @ y.\allowbreak{}t())} 少了一次大矩阵分配和一次大矩阵加法读写）。这也是第 \ref{ch:infra} 章相比原版 \src{joker-paper} 距离代码（先 \fn{expand} 再相加）更省显存的原因之一。
+  \item \fn{d2.clamp_min_(0)}：浮点舍入可能让距离平方算出 $-10^{-7}$ 这样的微小负值，\fn{clamp_min_(0)} 原地截断为非负。
+  \item \texttt{if x is y: d2.diagonal().zero\_\allowbreak{}()}：注意用的是 Python 的 \fn{is}（\textbf{对象身份}判断，两个变量是否指向同一个 Tensor 对象），而不是数值相等判断 \fn{torch.equal(x, y)}。如果用户传了两个数值完全相同但是分别创建的 Tensor（例如 \texttt{kernel(x, x.clone())}），\fn{x is y} 为 \fn{False}，就不会强制把对角清零，对角线上会因为内积舍入留下极小的非零残差（如 $10^{-6}$），再经 \fn{exp(-gamma*d2)} 后接近但略小于 1。这一点在写自定义测试时要注意；\fn{dense_block} 传入的是同一个切片对象 \texttt{self.kernel(x\_\allowbreak{}blk, x\_\allowbreak{}blk)}，\fn{x is y} 为真，所以对角严格清零（RBF 对角严格为 1）。
+\end{itemize}
+
+\fn{_gaussian}（第 25--29 行）直接在 \fn{d2} 上 \fn{d2 *= -gamma} 后 \fn{d2.exp_()} 返回——全程只有一个矩阵缓冲；\fn{_tstudent}（第 31--36 行）同样只做 \fn{d2 *= gamma}、\fn{d2.add_(1)}、\fn{d2.reciprocal_()}（$1/(1 + \gamma d^2)$），全部原位完成。
+
+\section{\fn{KernelMatvecOperator}（第 38--58 行）}
+这个类用于非 Flash 模式下的 \fn{Joker.gram(block)}：让上层代码能像对矩阵一样对“隐式矩阵算子”使用 \fn{K_blk @ alpha} 语法。
+\begin{itemize}
+  \item \texttt{\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(kernel\_\allowbreak{}matvec\_\allowbreak{}fn, x, kernel=None)}：保存三个引用——matvec 函数、当前块的数据张量 \fn{self.x}（形状 $(b, d)$）和核对象 \fn{self.kernel}。
+  \item \texttt{\_\allowbreak{}\_\allowbreak{}matmul\_\allowbreak{}\_\allowbreak{}(self, v)}：返回 \texttt{self.\_\allowbreak{}matvec(self.x, self.x, v)}——调用 KeOps/Flash 融合 matvec 计算 $\Kmat(x, x) v$，不物化矩阵。
+  \item \fn{dense_bytes(self)}：返回 \texttt{n * n * self.x.element\_\allowbreak{}size()}（如果把 $(n, n)$ 核矩阵物化出来要占多少字节；例如 $b=2048$ FP32 时为 $16{,}777{,}216$ 字节 $=16\ \text{MiB}$）。
+  \item \fn{dense(self)}：注释明确写着“Materialize K(x, x) with the dense pairwise kernel, not KeOps @ I”。如果有 \fn{self.kernel} 就直接调 \texttt{self.\allowbreak{}kernel(self.\allowbreak{}x, self.\allowbreak{}x)}（走核类的 \fn{__call__} 一次性生成稠密核矩阵，通常比拿单位矩阵去调 KeOps matvec 更快、更直接）；只有当 \texttt{self.kernel is None} 时才退化用单位矩阵 \fn{eye} 去调 matvec 挤出一列列矩阵元素。
+\end{itemize}
+
+\section{\fn{KernelBase}：全局开关、KeOps 检测与三级回退}
+\fn{KernelBase}（\src{kernel.py:61-114}）是几乎所有核类的基类（注意它不继承 \fn{torch.nn.Module}，就是普通 Python 类——所以里面的 \fn{self.W} 等参数不是 nn.Module 参数，不会自动被 \fn{.to()} 或优化器管理，设备完全靠 \fn{init_inexact} 里的 \fn{device} 参数手动指定）。
+
+三个类属性（第 62--64 行）是所有实例\textbf{共享}的类变量：
+\begin{itemize}
+  \item \fn{_use_keops = True}：是否允许尝试 KeOps；
+  \item \texttt{\_\allowbreak{}keops\_\allowbreak{}checked = False}、\texttt{\_\allowbreak{}keops\_\allowbreak{}available = False}：用于“只检测一次导入是否可用”的惰性缓存。
+\end{itemize}
+
+\fn{_check_keops()}（静态方法，第 70--79 行）：第一次调用时尝试 \texttt{from pykeops.\allowbreak{}torch import LazyTensor, Vi, Vj, Pm}，成功把 \fn{_keops_available} 设为 \fn{True}，捕获任何 \fn{Exception} 设为 \fn{False}，并把 \fn{_keops_checked} 置为 \fn{True}。之后每次调用直接返回缓存的布尔值，不再重复尝试 import。
+
+\texttt{kernel\_\allowbreak{}matvec(x\_\allowbreak{}i, x\_\allowbreak{}j, v\_\allowbreak{}j)}（第 87--102 行）的分派顺序在第 \ref{sec:keops-design} 节已给出完整代码，这里补充两个边界细节：
+\begin{itemize}
+  \item 第 89--91 行把 \fn{x_j} 和 \fn{v_j} 强制转成与 \fn{x_i} 相同的 \fn{device} 和 \fn{dtype}（\fn{v_j} 为整数型索引等输入也会被转 dtype；\fn{v_j} 通常应为浮点型）。如果 \fn{x_i} 是 FP32 而 \fn{v_j} 是 FP64，会按 \fn{x_i} 的 FP32 走，而不是抛错。
+  \item 第 95 和 100 行的 \texttt{except (ImportError, NotImplementedError): pass} 只捕获这两种异常！如果 KeOps 内部因为维度不匹配、显存不足（CUDA OOM）或编译失败抛出其他异常（例如 \fn{RuntimeError} 或 KeOps 自己的编译异常），\textbf{不会被这里吞掉}，而是直接向上抛给调用者——这避免了“真实 bug 被静默 fallback 掩盖成慢速计算”的问题。基类的 \fn{_keops_vec_impl} 默认抛 \texttt{NotImplementedError}（消息为 \texttt{f"KeOps not implemented for \{self.\allowbreak{}name\}"}），所以未实现 KeOps 的核（如 ArcCos、Linear、Poly、Sigmoid）会被精确地落入下一级。
+\end{itemize}
+
+\section{九个核类的定义与后端支持}
+本章所有核类的 \fn{_keops_vec_impl} 结构高度一致（构造 \texttt{xi=Vi(0,D), yj=Vj(1,D), pj=Vj(2,C), g=Pm(3,1)}，拼出核公式，执行 \texttt{(K * pj).sum\_\allowbreak{}reduction(axis=1)}），下面按类列出各核的数学定义、参数、边界处理与后端支持，汇总见表 \ref{tab:kernel-support-matrix}。
+
+\begin{table}[htbp]
+\centering
+\caption{核类支持矩阵与工厂函数别名（对应 \src{kernel.py:116-414} 与 \src{flash.py:46-55}）}
+\label{tab:kernel-support-matrix}
+\small
+\begin{tabularx}{\linewidth}{L{2.5cm}L{3.3cm}L{1.6cm}L{3.0cm}Y}
+\toprule
+核类 / 工厂名 & 数学定义 $k(\xv, \yv)$ & KeOps matvec & Flash/Triton & RFF / Fastfood \\
+\midrule
+\fn{KeRBF} \newline \fn{"rbf"} & $e^{-\gamma \norm{x-y}_2^2}$ & 支持 & 支持（\fn{KERNEL_TYPE=0}） & RFF：$W \sim \mathcal{N}(0, 2\gamma)$；Fastfood（标记 experimental） \\
+\fn{KeLaplace} \newline \fn{"lap"} & $e^{-\gamma \norm{x-y}_1}$（\textbf{L1 距离}） & 支持 & \textbf{不支持} & RFF：$W_{ij} \sim \text{Cauchy}(0,\gamma)$；Fastfood 抛 \texttt{NotImplementedError} \\
+\fn{KeMatern12} \newline \fn{"matern"}, \fn{"matern12"}, \fn{"matern0.5"}, \fn{"exp"} & $e^{-\gamma r}$，$r=\norm{x-y}_2$ & 支持 & 支持（\fn{KERNEL_TYPE=1}） & 未实现（\fn{init_inexact} 抛 \texttt{NotImplementedError}） \\
+\fn{KeMatern32} \newline \fn{"matern32"}, \fn{"matern1.5"} & $(1+\gamma r)e^{-\gamma r}$，$r=\norm{x-y}_2$ & 支持 & \textbf{不支持} & 未实现 \\
+\fn{KeStudenT} \newline \fn{"student"} & $1/(1+\gamma \norm{x-y}_2^2)$ & 支持 & 支持（\fn{KERNEL_TYPE=2}） & 未实现 \\
+\fn{KeArcCos} \newline \fn{"arccos"}（另有 \fn{arc_cos}, \fn{arc} 工厂别名，CLI 仅 \fn{arccos}） & 见下方 ArcCos 公式（order 0/1） & \textbf{无专门实现}（落 \texttt{\_\allowbreak{}fused\_\allowbreak{}matvec\_\allowbreak{}impl} 物化矩阵） & 支持（\fn{KERNEL_TYPE=3} + \fn{ARC_ORDER}） & 未实现（非平移不变核） \\
+\fn{KeLinear} \newline \fn{"linear"}（仅工厂，不在 CLI choices） & $x^\top y$ & 无 & 不支持 & \fn{init_inexact} 令 map 为恒等映射 \fn{lambda x: x} \\
+\fn{KePoly} \newline \fn{"poly"}（仅工厂） & $(x^\top y + 1)^{\text{degree}}$ & 无 & 不支持 & 未实现 \\
+\fn{KeSigmoid} \newline \fn{"sigmoid"}（仅工厂） & $\tanh(\alpha\, x^\top y + \beta)$ & 无 & 不支持 & 未实现 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{\fn{KeRBF}（第 116--156 行）}
+\begin{itemize}
+  \item \texttt{\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(gamma=1.0)}：调 \texttt{super().\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}("rbf")}，存 \fn{self.gamma}。
+  \item \fn{__call__(x, y)}：\texttt{\_\allowbreak{}gaussian(x, y, self.gamma)}。
+  \item \fn{_keops_vec_impl}：\texttt{d2 = ((xi - yj) ** 2).\allowbreak{}sum()}（KeOps 中 \fn{(...).sum()} 默认对最后一维即特征维求和），\texttt{K = (-g * d2).exp()}；最后调 \texttt{result(x\_\allowbreak{}i, x\_\allowbreak{}j, v\_\allowbreak{}j, torch.tensor([self.gamma], device=x\_\allowbreak{}i.device, dtype=x\_\allowbreak{}i.dtype))}。注意这里每次调用都新建一个 1 元素 GPU 参数张量传给位置 3（对应 \fn{Pm(3, 1)} 里的位置编号 3！因为 \fn{result} 的参数位置依次是 0: \fn{x_i}, 1: \fn{x_j}, 2: \fn{v_j}, 3: \fn{gamma} 参数张量——\texttt{Vi(0,.\allowbreak{}.\allowbreak{}.\allowbreak{}), Vj(1,.\allowbreak{}.\allowbreak{}.\allowbreak{}), Vj(2,.\allowbreak{}.\allowbreak{}.\allowbreak{}), Pm(3,.\allowbreak{}.\allowbreak{}.\allowbreak{})} 里的数字就是参数在调用时的位置序号）。
+  \item \fn{_fused_matvec_impl}（第 134--138 行）：直接用广播公式 \texttt{d2 = (x\_\allowbreak{}i*x\_\allowbreak{}i).sum(dim=1, keepdim=True) + (x\_\allowbreak{}j*x\_\allowbreak{}j).sum(dim=1) - 2*x\_\allowbreak{}i @ x\_\allowbreak{}j.t()} 算 \fn{d2} 后 \texttt{(-self.gamma * d2).exp\_\allowbreak{}()} 再 \fn{K @ v_j}。和 \fn{_get_d2_matrix} 相比这里省略了 \fn{x is y} 对角清零（反正 RBF 在 $d^2 \approx 0$ 时 \fn{exp} 出来也是 $\approx 1$）和原地累加 \fn{addmm_}。
+  \item \fn{init_inexact}（第 140--151 行）：
+  \item \texttt{inexact\_\allowbreak{}type == "rff"}：\texttt{self.W = torch.randn(dim, n\_\allowbreak{}features, ...) * sqrt(2*gamma)}，\texttt{self.b = torch.rand(n\_\allowbreak{}features) * 2*pi}（均匀分布在 $[0, 2\pi)$），并设置闭包 \texttt{self.apply\_\allowbreak{}inexact\_\allowbreak{}map = lambda x: torch.cos(torch.mm(x, self.W) + self.b) * sqrt(2/n\_\allowbreak{}features)}（缩放因子在闭包外算成 Python 浮点常数，每次前向不用重算开方）。
+  \item \texttt{inexact\_\allowbreak{}type == "fastfood"}：先算 \texttt{sig = (1 / (2*self.\allowbreak{}gamma)) ** 0.\allowbreak{}5}（对应核带宽参数 $\sigma = 1/\sqrt{2\gamma}$），构造 \texttt{Fastfood(dim, n\_\allowbreak{}features // dim, sig, device=device, dtype=torch.float32)}——注意 \fn{dim_multiplier} 用了整数除法 \fn{n_features // dim}！如果 \fn{n_features} 不能被 \fn{dim} 整除（例如 $M=100{,}000, d=3072$ 时 $100000 // 3072 = 32$，\texttt{output\_\allowbreak{}dim = 32*3072 = 98304} 小于请求的 $100{,}000$！），Fastfood 实际输出维度就会小于 \fn{InexactJoker.beta} 分配的行数 \fn{n_features}，导致矩阵乘法维度不匹配报错。这是一个使用 Fastfood 时必须把 \fn{n_features} 设为 \fn{dim} 整数倍才安全的硬性约束。此外此处 Fastfood 内部强制 \texttt{dtype=torch.float32}。最后打印 experimental 警告。
+  \item \fn{__repr__}/\fn{__str__}：返回形如 \texttt{Kernel(rbf, gamma=...)} 的字符串（在日志和 stdout 第一行 \fn{Kernel: ...} 里看到的就是它）。
+\end{itemize}
+
+\subsection{\fn{KeLinear}、\fn{KePoly}、\fn{KeSigmoid}（第 159--202 行）}
+\begin{itemize}
+  \item \fn{KeLinear}：\fn{__call__} 返回 \fn{x @ y.t()}；\fn{init_inexact} 把 \fn{apply_inexact_map} 设为 \fn{lambda x: x}（线性核本来就在原始特征空间做内积，不需要随机特征近似，输入 \fn{x} 本身就是特征）。注意它的 \fn{init_inexact} 签名里没有 \fn{inexact_type} 形参（签名是 \texttt{init\_\allowbreak{}inexact(self, dim, n\_\allowbreak{}features, device="cuda:0", dtype=torch.float64)}），而 \fn{InexactJoker} 调用 \fn{init_inexact} 时传了关键字参数 \texttt{inexact\_\allowbreak{}type=feature\_\allowbreak{}type}（\src{joker.py:485-488}）！这意味着如果用 \fn{KeLinear} 配合 \fn{InexactJoker} 会触发 \texttt{TypeError: KeLinear.init\_\allowbreak{}inexact() got an unexpected keyword argument 'inexact\_\allowbreak{}type'}——属于代码中未接好线的小边角，CLI \fn{--kernel} 的 choices 里也根本没有 \fn{linear}（\src{run_config.py:45}），普通用户碰不到。
+  \item \fn{KePoly(degree=2)}：\texttt{(x @ y.\allowbreak{}t() + 1) ** self.\allowbreak{}degree}。工厂 \texttt{make\_\allowbreak{}kernel("poly")} 取参数 \texttt{kwargs.\allowbreak{}get("degree", kwargs.\allowbreak{}get("d", 2))}（优先 \fn{degree}，其次 \fn{d}，默认 2；\src{run_config.py:134} 传的是 \fn{degree=d}，其中 \fn{d} 是输入特征维度 $d$——所以走 \texttt{RuntimeConfig.get\_\allowbreak{}kernel} 构造 \fn{poly} 时默认次数会变成输入维度 $d$！同样 CLI 里没开放 \fn{poly}，无实际影响）。
+  \item \texttt{KeSigmoid(alpha=1.\allowbreak{}0, beta=0.\allowbreak{}0)}：\texttt{torch.\allowbreak{}tanh(self.\allowbreak{}alpha * x @ y.\allowbreak{}t() + self.\allowbreak{}beta)}（注意运算符优先级：\texttt{self.alpha * x @ y.t()} 中 \fn{*} 和 \fn{@} 优先级相同从左往右算，所以是先算 \fn{self.alpha * x} 再 \fn{@ y.t()}，与 $\alpha(xy^\top)$ 数学等价）。工厂函数第 408 行写的是 \texttt{return KeSigmoid(gamma)}——把 \fn{gamma} 作为第一个位置参数传给了 \fn{alpha}，而 \fn{beta} 保持默认 0（跟用户设想的 \fn{gamma} 名字含义有偏差，同样属于未开放到 CLI 的边角实现）。
+\end{itemize}
+
+\subsection{\fn{KeStudenT}（第 204--234 行）与拼写别名}
+类名拼写是 \fn{KeStudenT}（少了一个 \fn{t}，末尾大写 \fn{T}），\fn{self.name} 字符串是 \fn{"Student-T"}（带连字符）。第 390 行提供别名 \texttt{KeStudentT = KeStudenT} 方便按正常拼写导入（\src{kernels/__init__.py} 把两个名字都导出了）。
+
+它的 \fn{_keops_vec_impl} 比 RBF 多传了一个 \fn{Pm(4, 1)} 叫 \fn{one}（表示常数 1，因为 KeOps 符号图里混写 Python 浮点常数和参数张量时，用参数 \fn{one} 最稳妥），公式为 \texttt{K = one / (one + g * d2)}，调用时多传 \fn{torch.ones(1, ...)} 作为第 4 个位置参数。Flash 的 \fn{KERNEL_TYPE=2} 也是支持列表里的第三种核。
+
+\subsection{\fn{KeLaplace}（第 236--278 行）与 Matérn-1/2 的区分}
+\begin{itemize}
+  \item \fn{__call__} 用 \texttt{torch.cdist(x, y, p=1)} 计算 \textbf{L1 距离} $\sum_k |x_k - y_k|$（不是欧氏距离 $\|x-y\|_2$！），乘 $-\gamma$ 后 \fn{exp_}。Laplace 核是坐标维上的乘积核 $\prod_{m=1}^d \exp(-\gamma |x_m - y_m|) = \exp(-\gamma \sum_m |x_m-y_m|)$，数学上自洽。
+  \item \fn{_keops_vec_impl} 里距离写法是 \texttt{r = (xi - yj).\allowbreak{}abs().\allowbreak{}sum()}（绝对值求和，正是 L1 范数）。
+  \item \fn{init_inexact} 只支持 \fn{"rff"}：\texttt{cauchy = torch.\allowbreak{}distributions.\allowbreak{}cauchy.\allowbreak{}Cauchy(0, self.\allowbreak{}gamma)}，\texttt{self.W = cauchy.sample((dim, n\_\allowbreak{}features)).to(device=device, dtype=dtype)}（先按分布对象在 CPU 或默认设备采样成 FP32 张量再搬到目标 \fn{device/dtype}——\texttt{torch.\allowbreak{}distributions.\allowbreak{}Cauchy.\allowbreak{}sample} 默认在 CPU 上采样，随后 \fn{.to(device)} 拷贝到 GPU）。若传 \fn{"fastfood"} 抛 \texttt{NotImplementedError("Fastfood not implemented for Laplace kernel")}。
+  \item 它与 \fn{KeMatern12} 的距离度量不同：Matérn-1/2（\fn{matern}）是 $\exp(-\gamma \|x-y\|_2)$（欧氏距离），\fn{lap} 是 $\exp(-\gamma \|x-y\|_1)$（L1 距离，即各维绝对差之和）。两者在代码中是不同的类，docstring（\src{kernel.py:282-286}）明确写着 \texttt{"This is NOT Joker's lap kernel"}。Flash 白名单只包含 \fn{KeMatern12}；Triton 的 \fn{KERNEL_TYPE=1} 计算的也是欧氏距离形式的 Matern-1/2，不支持 L1 距离的 Laplace。
+\end{itemize}
+
+\subsection{\fn{KeMatern12}（第 281--317 行）与 \fn{KeMatern32}（第 320--358 行）}
+\begin{itemize}
+  \item \fn{KeMatern12}：\fn{__call__} 调 \fn{_get_d2_matrix} 后 \texttt{r = d2.clamp\_\allowbreak{}min\_\allowbreak{}(0).sqrt\_\allowbreak{}()}，返回 \texttt{(-self.\allowbreak{}gamma * r).\allowbreak{}exp()}（$\gamma$ 通常对应 $1/\ell$ 长度尺度倒数；若用 \fn{--kernel-sig}，\fn{lap} 和 \fn{matern} 的 \fn{gamma} 换算都是 \fn{1/sigma}）。它的 KeOps 实现里 \texttt{r = ((xi - yj) ** 2).\allowbreak{}sum().\allowbreak{}sqrt()}。KeOps 的 matvec 支持，Flash 支持（\fn{KERNEL_TYPE=1}），RFF 未实现。
+  \item \fn{KeMatern32}：\texttt{gr = r * self.gamma}，返回 \texttt{(gr + 1) * (-gr).exp()}。KeOps 支持（同样用 \fn{one} 参数），Flash 不支持（不在白名单，显式指定 \texttt{--kernel-backend flash} 会报 \fn{ValueError}），RFF 不支持。尽管 CLI \fn{--kernel} 的 choices 包含 \fn{matern32}，它在 \texttt{kernel\_\allowbreak{}backend="auto"} 下会自动退回 KeOps matvec（预测/状态更新）+ dense 块（$\Kmat_{BB}$）路径正常工作。
+\end{itemize}
+
+\subsection{\fn{KeArcCos}（第 361--387 行）：保护最完整的核实现}
+构造器 \fn{order} 只允许 0 或 1（否则抛 \texttt{ValueError("ArcCos supports order 0 or 1")}），\fn{name} 为 \fn{"arccos0"} 或 \fn{"arccos1"}。\fn{__call__}（第 368--382 行）其分支结构直接对应第 \ref{ch:triton-flash} 章 Triton epilogue 中的保护逻辑：
+\begin{lstlisting}
+norm_x = torch.linalg.vector_norm(x, dim=1, keepdim=True)   # (n_x, 1)
+norm_y = torch.linalg.vector_norm(y, dim=1, keepdim=True)   # (n_y, 1)
+valid = (norm_x > 0) & (norm_y.T > 0)                       # (n_x, n_y)
+inv_x = torch.where(norm_x > 0, norm_x.reciprocal(), torch.zeros_like(norm_x))
+inv_y = torch.where(norm_y > 0, norm_y.reciprocal(), torch.zeros_like(norm_y))
+cos_theta = ((x @ y.T) * inv_x * inv_y.T).clamp_(-1.0, 1.0)
+if x is y:
+    cos_theta.diagonal().fill_(1.0)
+theta = torch.acos(cos_theta)
+\end{lstlisting}
+\begin{enumerate}
+  \item \fn{norm_x}, \fn{norm_y} 用 \fn{keepdim=True} 保留为列向量 $(n, 1)$，方便广播。
+  \item \fn{valid} 是 $(n_x, n_y)$ 布尔矩阵，标记两端样本范数是否都严格大于 0。
+  \item \fn{inv_x, inv_y} 用 \fn{torch.where} 把零范数样本的倒数安全设为 $0$（而不是直接 \fn{1/norm} 产生 \fn{inf} 再在 \fn{0 * inf} 里变 \fn{NaN}——即使先乘后 \fn{where} 在 PyTorch 里 \fn{NaN} 也可能污染梯度，这里在源头就避免了 \fn{inf}）。内积 \fn{dot} 乘 \fn{inv_x * inv_y.T} 得到余弦相似度，再 \fn{clamp_(-1.0, 1.0)} 防止浮点误差出现 $1.0000001$ 导致 \fn{acos} 返回 \fn{NaN}。
+  \item 当 \fn{x is y} 时把 \fn{cos_theta} 对角线显式填为 $1.0$，使得非零范数样本的自相关角 $\theta_{ii} = \arccos(1) = 0$ 严格精确（order 0 对角严格为 1，order 1 对角严格为 $\norm{x}^2$）。注意如果零向量在 \fn{x} 里，这里对角也被填了 1，但紧接着最后一步 \texttt{torch.\allowbreak{}where(valid, value, zeros)} 会依据 \fn{valid=False} 把零向量对应的整行整列全部清零——所以零向量的自对角核值是 \textbf{0} 而不是 1！（Triton kernel 里 \fn{SELF_GRAM} 对 ArcCos 也专门写成 \texttt{where(valid, 1.0, 0.0)} 或 \texttt{where(valid, r\_\allowbreak{}stat*c\_\allowbreak{}stat, 0.0)}，正是为了保持与这个行为一致。）
+  \item order 0 返回 \texttt{1.0 - theta / torch.pi}；order 1 先算 \texttt{sin\_\allowbreak{}theta = (1.0 - cos\_\allowbreak{}theta.square()).clamp\_\allowbreak{}min\_\allowbreak{}(0).sqrt\_\allowbreak{}()}，再算 \texttt{norm\_\allowbreak{}x * norm\_\allowbreak{}y.T * (sin\_\allowbreak{}theta + (torch.pi - theta) * cos\_\allowbreak{}theta) / torch.pi}。注意 order 1 的核值带有范数因子 $\norm{x}\norm{y}$，如果样本范数本身很大（比如未标准化的原始向量范数为 20），核值最大可达 $\approx \pi$ 量级乘以范数平方（其实 $\max_{\theta} [\sin\theta + (\pi-\theta)\cos\theta]/\pi$ 在 $\theta=0$ 时为 $\pi/\pi = 1$，所以单元素最大就是 $\norm{x}\norm{y}$——这就是第 \ref{ch:testing} 章精度表里 ArcCos-1 的 \fn{max_abs} 接近 1 而其他核只有 $0.004$ 的原因：它的核值本身尺度就有几十上百！）。
+\end{enumerate}
+
+ArcCos 没有实现 KeOps，因此在默认 \fn{_use_keops=True} 下调用它的 \fn{kernel_matvec} 会走完第 1 级（抛 \texttt{NotImplementedError} 被捕获）进入第 2 级基类 \fn{_fused_matvec_impl} = \texttt{self(x\_\allowbreak{}i, x\_\allowbreak{}j) @ v\_\allowbreak{}j}，物化 $(n_i, n_j)$ 矩阵。如果 $n_j = 510{,}000$、$n_i = 2048$，单份矩阵 FP32 要 $3.89\ \text{GiB}$，这就是为什么不启用 Flash 时全尺寸 ArcCos matvec 代价极高、精度检查脚本也只对 ArcCos 测 Flash（第 \ref{ch:testing} 章细讲）。
+
+\section{\fn{make_kernel} 与 \src{kernels/__init__.py} 导出}
+
+工厂函数 \texttt{make\_\allowbreak{}kernel(kernel: str, **kwargs)}（\src{kernel.py:393-414}）的完整映射：
+\begin{itemize}
+  \item \texttt{gamma = float(kwargs.\allowbreak{}get("gamma", 1.\allowbreak{}0))} 在函数开头统一取出。
+  \item \fn{"rbf"} $\to$ \fn{KeRBF(gamma)}；\fn{"lap"} $\to$ \fn{KeLaplace(gamma)}；
+  \item \texttt{("matern", "matern12", "matern0.\allowbreak{}5", "exp")} $\to$ \fn{KeMatern12(gamma)}（注意 \fn{"matern"} 默认是 1/2 阶，不是 3/2 阶！）；
+  \item \texttt{("matern32", "matern1.\allowbreak{}5")} $\to$ \fn{KeMatern32(gamma)}；
+  \item \fn{"linear"} $\to$ \fn{KeLinear()}（忽略 \fn{gamma}）；
+  \item \fn{"poly"} $\to$ \texttt{KePoly(kwargs.\allowbreak{}get("degree", kwargs.\allowbreak{}get("d", 2)))}；
+  \item \fn{"sigmoid"} $\to$ \fn{KeSigmoid(gamma)}；
+  \item \fn{"student"} $\to$ \fn{KeStudenT(gamma)}；
+  \item \texttt{("arccos", "arc\_\allowbreak{}cos", "arc")} $\to$ \texttt{KeArcCos(int(kwargs.\allowbreak{}get("order", 0)))}；
+  \item 其他字符串抛 \texttt{ValueError(f"Unknown kernel: \{kernel\}")}。
+\end{itemize}
+
+而包导出文件 \src{src/kernels/__init__.py} 的 \fn{__all__} 只列出 10 个名字：\texttt{KeArcCos, KeLaplace, KeMatern12, KeMatern32, KeRBF, KeStudenT, KeStudentT, KernelBase, KernelMatvecOperator, make\_\allowbreak{}kernel}。因此 \texttt{from kernels import KeLinear} 会报 \fn{ImportError}，需写成 \texttt{from kernels.\allowbreak{}kernel import KeLinear}；\texttt{FlashDotKernelBackend} 也不在 \fn{kernels.__init__} 里，外部代码都是从 \src{kernels.flash} 直接导入的（例如 \src{joker.py:11} 的 \texttt{from kernels.\allowbreak{}flash import FlashDotKernelBackend}）。当核类型与设备精度满足 Flash 白名单时，外层正是用 \src{kernels.flash} 中的后端接管这条核接口——它的 Triton 实现与 host 封装在下一章展开。

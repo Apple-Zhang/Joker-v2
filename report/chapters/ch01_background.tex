@@ -1,0 +1,197 @@
+\chapter{模型背景与问题定义}
+\label{ch:background}
+
+核方法把非线性结构编码进一个正定核矩阵 $\Kmat$，其存储规模随训练样本数 $N$ 平方增长。Joker（\cite{zhang2025joker}）用对偶块坐标下降绕开全矩阵分解：每一步固定其余样本的对偶系数，只更新 $b$ 个样本对应的系数，把计算限制在一个 $b \times b$ 的小核矩阵上。
+
+\src{joker-v2} 是这一算法的单 GPU PyTorch 实现。它在同一套外层循环下支持精确核模型 \fn{Joker} 与随机特征近似模型 \fn{InexactJoker}，覆盖回归与分类的五种损失函数，并把核矩阵向量积交给 Triton、KeOps 或 PyTorch dense 后端，把块子问题交给 Cholesky 或 DW-ADMM 求解器。理解这套代码的主线，是追踪三个量在每一步如何流动：对偶系数矩阵 $\av$、块外样本贡献的梯度常数项，以及缓存的全局核预测 $\bv$。
+
+\section{符号约定与核模型预备知识}
+\label{sec:preliminaries}
+
+本书研究监督学习问题。记样本空间为 $\mathcal{X} \subseteq \Real^d$，标签集合为 $\mathcal{Y}$，训练集由 $N$ 个样本组成：
+\[
+  \{(\xv_i, y_i)\}_{i=1}^{N}, \qquad i \in [N] := \{1, 2, \dots, N\},
+\]
+其中 $\xv_i \in \mathcal{X}$ 是第 $i$ 个样本的特征向量（粗体小写字母），$y_i \in \mathcal{Y}$ 是它的标量标签。回归任务的标签集合 $\mathcal{Y} \subseteq \Real$；二分类任务取 $\mathcal{Y} = \{-1, +1\}$，后面 LogLoss 和 SVM 盒约束中出现的乘积 $y_i \alpha_i$ 就依赖这一符号约定。
+
+在代码中，样本按行堆叠成二维矩阵 $\Xmat \in \Real^{N \times d}$（变量名 \fn{x} 或 \fn{self.x}，形状 $(N, d)$），标签堆叠成二维矩阵（变量名 \fn{y} 或 \fn{self.y}，形状 $(N, m)$）。正式数据集类在 \src{src/task/task.py} 中用 \fn{.unsqueeze(1)} 把单任务标签整理成 $(N, 1)$，CIFAR-5M 的 one-vs-rest（OvR，一对多）分类则整理成 $(N, 10)$。模型构造器按 \texttt{n\_\allowbreak{}target = 1 if y.dim() == 1 else y.size(1)}（\src{src/joker.py:49}）确定输出列数，所以与 \fn{alpha} 逐元素相乘的标签张量应保持 $(N, m)$（或列方向宽度为 1 可广播）的形状，单任务标签不要在入口处省掉最后一维。
+
+\textbf{核函数 $k$、特征映射 $\varphi$ 与核矩阵 $\Kmat$。} 一个 Mercer 正定核函数 $k(\cdot, \cdot) : \mathcal{X} \times \mathcal{X} \to \Real$ 对应一个再生核希尔伯特空间（RKHS）$\mathcal{H}$ 及特征映射 $\varphi : \mathcal{X} \to \mathcal{H}$，满足内积恒等式（\cite{scholkopf2002learning}）：
+\begin{equation}
+  k(\xv, \xv') = \inner{\varphi(\xv)}{\varphi(\xv')}_{\mathcal{H}}.
+  \label{eq:kernel-def}
+\end{equation}
+这里 $\inner{\cdot}{\cdot}_{\mathcal{H}}$ 是 $\mathcal{H}$ 中的内积，而下标省略时的 $\inner{\cdot}{\cdot}$ 表示普通向量内积。式 \eqref{eq:kernel-def} 给出了核方法的关键接口：不必显式写出高维映射 $\varphi$，就能用标量核函数 $k$ 算出特征空间内积。把 $N$ 个训练样本两两之间的核值排成矩阵，得到 Gram 矩阵（核矩阵）
+\[
+  \Kmat \in \Real^{N \times N}, \qquad \Kmat_{ij} = k(\xv_i, \xv_j).
+\]
+它是正定核对应的矩阵，因此对称且半正定。全书中粗体 $\Kmat$ 指这个矩阵；个别与代码变量名贴近的简写如 $K_{B,:}$ 与 $\Kmat_{B,:}$ 等价，代码里的 \fn{K_blk} 则专指当前块的子矩阵 $\Kmat_{BB}$。
+
+表 \ref{tab:prelim-symbols} 汇总了核心数学符号与代码变量的含义、形状和易混淆点，后文可随时回查。
+
+\begin{table}[!htb]
+\centering
+\caption{贯穿全书的核心符号与代码变量对照}
+\label{tab:prelim-symbols}
+\small
+\begin{tabularx}{\linewidth}{L{3.1cm}L{4.9cm}Y}
+\toprule
+数学符号 & 含义与形状 & 代码对应与说明 \\
+\midrule
+$\mathcal{X}, \mathcal{Y}, \mathcal{H}$ & 样本空间、标签集合、再生核希尔伯特空间 & $\mathcal{H}$ 上的内积记作 $\inner{\cdot}{\cdot}_{\mathcal{H}}$ \\
+$\xv_i, y_i$ & 第 $i$ 个样本的特征向量（$\Real^d$）与标量标签 & $\Xmat$ 的第 $i$ 行与标签矩阵的第 $i$ 行元素 \\
+$\Xmat$ 与标签矩阵 & 输入矩阵 $\Xmat \in \Real^{N \times d}$；标签矩阵 $(N, m)$ & \fn{self.x}（\fn{x}）；\fn{self.y}（\fn{y}），单任务 $(N,1)$ \\
+$\yv \in \Real^N$ & 单输出任务的标签列向量（公式简写） & 二维单任务标签矩阵 \fn{y} 去掉长度 1 的维 \\
+$N$ & 训练样本总数（MSD 为 $463{,}715$，CIFAR-5M 约 $4.00\times 10^6$） & \fn{self.n_train}（\fn{n_train}）或 \fn{x.size(0)}；论文原式记作 $n$ \\
+$n$ & 局部行数：在第 \ref{ch:criterion}--\ref{ch:optimizer} 章求解器与张量广播中指当前块的行数 & 主块中 $n = b$；尾块 $n < b$（如 MSD 尾块宽 867） \\
+$b$（\fn{opt_blksz}） & 优化块大小，即每次更新的样本数上限 $|B| \le b$ & 默认 CLI 值 $2048$；区别于 \fn{data_blksz} \\
+$d$ 与 \fn{d_pad} & 输入特征维数；零填充后的特征宽度（32 的倍数） & MSD $d=90$ 补到 $96$；CIFAR-5M $d=3072$ \\
+$m$（\fn{n_target}） & 目标列数：单输出为 $1$，多任务 OvR 为列数 & \fn{self.n_target}；$\av$、$\bv$ 的第二维 \\
+$M$（\fn{n_features}） & RFF / Fastfood 的显式特征维数，与 $N$ 无关 & 例如 $M = 100{,}000$；不要与块宽 $b$ 混淆 \\
+$k(\cdot,\cdot)$、$\varphi(\cdot)$ & 标量核函数 $k : \mathcal{X}\times\mathcal{X}\to\Real$ 与特征映射 $\varphi(\xv)\in\mathcal{H}$ & $k$ 不是矩阵；\fn{kernel(x, y)} 计算的是 $k$ 的矩阵值 \\
+$\Kmat$（简写 $K$） & Gram 矩阵 $\Kmat \in \Real^{N\times N}$，元素 $\Kmat_{ij} = k(\xv_i, \xv_j)$ & 块子矩阵 $\Kmat_{BB}$ 在代码中为 \fn{K_blk}（或 \fn{K}） \\
+$\thv$ 与 $\av$ & RKHS 中的模型权重 $\thv \in \mathcal{H}$ 与对偶系数矩阵 $\av \in \Real^{N\times m}$ & \fn{self.alpha} 存 $\av$；多目标第 $j$ 列对应 $\thv^{(j)} = \sum_i \alpha_{ij}\varphi(\xv_i)$ \\
+$\bv$（基类 \fn{self.beta}） & 全局预测缓存 $\bv \approx \Kmat\av$，形状 $(N, m)$ & 仅在基类 \fn{Joker} 中是 $\Kmat\av$；子类含义见前言命名冲突表 \\
+$\psi(\xv)$、$\Psimat$、$\Wmat$ & RFF 特征 $\psi(\xv)\in\Real^M$、特征矩阵 $\Psimat\in\Real^{N\times M}$、频率矩阵 $\Wmat\in\Real^{d\times M}$ & 后端 \fn{weight} 存 \fn{W} 的转置 $(M, d)$；$\Psimat$ 的第 $i$ 行为 $\psi(\xv_i)^\top$ \\
+$\thv_{\text{feat}}$ & 特征空间权重 $\thv_{\text{feat}} = \Psimat^\top \av \in \Real^{M \times m}$ & \fn{InexactJoker} 中覆盖重建的 \fn{self.beta} \\
+$\ell(y, u)$、$c$、$\lambda$ & 原始损失（预测 $u = \inner{\thv}{\varphi(\xv)}_{\mathcal{H}}$）、惩罚系数 $c$、正则参数 $\lambda = 1/c$ & \fn{criterion.c}；\fn{--alpha} 是惩罚增长因子，与 $\av$ 无关 \\
+$\inner{\cdot}{\cdot}$、$\norm{\cdot}$、$l \le u$ & 内积、范数（$\norm{\av}_F$ 为 Frobenius 范数）、逐元素不等式 & $l_i \le \alpha_{ij} \le u_i$ 对每个元素成立；\fn{criterion.box(y)} 返回 $(l, u)$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{下标集合与子矩阵写法。} 记 $[N] = \{1, \dots, N\}$。用 $B \subseteq [N]$ 表示当前块的样本下标集合（$|B| \le b$），用 $-B := [N] \setminus B$ 表示块外下标集合。对任意行下标集 $S$ 和列下标集 $T$，$\Kmat_{S,T}$ 表示取第 $S$ 行、第 $T$ 列交叉处元素构成的子矩阵，并约定简写：
+\[
+  \Kmat_{S,:} := \Kmat_{S,[N]}, \qquad
+  \Kmat_{:,T} := \Kmat_{[N],T}, \qquad
+  \Kmat_{BB} := \Kmat_{B,B}.
+\]
+对偶系数矩阵也按行切片：$\alpha_B \in \Real^{|B| \times m}$ 表示 $\av$ 的第 $B$ 行（连续块时对应 \fn{self.alpha[start:end]}）。因此 $\Kmat_{B,:}\av$ 是第 $B$ 块样本对全部训练样本的核预测（等于 $\bv$ 的第 $B$ 行 $\beta_B$），而 $\Kmat_{B,-B}\alpha_{-B}$ 是块外样本对第 $B$ 块的贡献。
+
+\section{工程问题：为什么不能直接物化 $\Kmat$}
+
+式 \eqref{eq:kernel-def} 允许我们不显式构造 $\varphi$，但训练与预测的数值计算仍高度依赖核矩阵 $\Kmat$（或其与向量的乘积）。在 $N$ 达到几十万时，显式存储 $\Kmat$ 的代价立刻显现。
+\begin{itemize}
+  \item 一块 $b \times N$ 的交叉核矩阵（$b = 2048$，$N = 510{,}000$）包含 $1{,}044{,}480{,}000$ 个元素，占
+        \[
+          2048 \times 510000 \times 4 = 4{,}177{,}920{,}000\ \text{字节} \approx 3.89\ \text{GiB}.
+        \]
+        单次物化就接近 $4\ \text{GiB}$；若同时保留多份中间张量，24 GB 显存很快耗尽。
+  \item 完整的 $\Kmat$（$N = 510{,}000$ 方阵）约有 $2.601 \times 10^{11}$ 个元素，FP32 存储约需 $969\ \text{GiB}$；MSD 训练集 $N = 463{,}715$ 对应的全核矩阵也需约 $802\ \text{GiB}$，远超单张 RTX 4090 的 $24\ \text{GB}$ 显存。
+  \item 经典核岭回归闭式解 $\av = (\Kmat + \lambda \mathbf{I})^{-1}\yv$ 需要 Cholesky 分解，浮点运算量随 $O(N^3)$ 增长；$N \approx 5\times 10^5$ 时，仅分解一项在消费级 GPU 上就要耗费极长时间。
+\end{itemize}
+
+Joker 框架的目标是统一处理多类回归与分类损失（MSE/KRR、Huber、平方铰链 SVM、Logistic、$\varepsilon$-不敏感 SVR），并让训练在单张消费级 GPU 上完成（原论文面向 RTX 3080 10 GB，\src{joker-v2} 的测量平台为 RTX 4090 24 GB）。它的结构手段是\textbf{外层块坐标下降}：每次只物化当前块的 $b \times b$ 核矩阵 $\Kmat_{BB}$，把与全量样本的耦合收敛到一个向量矩阵乘积。第 \ref{ch:original} 章将看到，把这个向量乘积算得快、把 $b \times b$ 子问题解得快，才是工程实现真正的难点。
+
+\section{统一原始目标与两条模型路线}
+
+代码求解的正则经验风险最小化问题写为（\cite{zhang2025joker}）
+\begin{equation}
+  \min_{\thv \in \mathcal{H}}\ \frac{1}{2}\inner{\thv}{\thv}_{\mathcal{H}}
+  + c \sum_{i=1}^{N} \ell\!\left(y_i, \inner{\thv}{\varphi(\xv_i)}_{\mathcal{H}}\right),
+  \label{eq:primal}
+\end{equation}
+其中 $c > 0$ 是惩罚系数，$\ell(y_i, u_i)$ 度量标签 $y_i$ 与模型预测 $u_i = \inner{\thv}{\varphi(\xv_i)}_{\mathcal{H}}$ 的偏差，正则项抑制 $\thv$ 在 RKHS 中的范数以控制模型复杂度。
+
+文献中常见的等价写法是把正则系数放在前面：$\min_{\thv\in\mathcal{H}} \frac{\lambda}{2}\norm{\thv}_{\mathcal{H}}^2 + \sum_{i=1}^{N} \ell(y_i, \inner{\thv}{\varphi(\xv_i)}_{\mathcal{H}})$。将式 \eqref{eq:primal} 两边同乘 $\lambda = 1/c$ 就得到该形式，正缩放不改变最优解。这一换算直接影响代码中的线性系统：MSE 的块线性方程组是 $(\Kmat_{BB} + \frac{1}{c}\mathbf{I})\alpha_B = Y$，对角偏移是 $1/c = \lambda$，而不是把乘数 $c$ 加到对角线上。
+
+代码沿两条路线表示 $\thv$：直接用训练样本表示，或用固定维数的显式随机特征表示。
+
+\subsection{精确核路线：\fn{Joker}（\fn{n_rff = -1}）}
+由表示定理，最优解可写成训练样本特征映射的线性组合：
+\[
+  \thv = \sum_{i=1}^{N} \alpha_i \varphi(\xv_i), \qquad
+  \inner{\thv}{\varphi(\xv_j)} = (\Kmat \av)_j.
+\]
+在 \src{joker-v2/src/joker.py:87-95} 中，模型维护两个常驻 GPU 的状态张量：
+\begin{itemize}
+  \item \fn{self.alpha}：对偶系数矩阵 $\av$，形状 $(N, m)$，dtype 为 \fn{self.dtype}（默认 FP32）。单输出任务 $m=1$；CIFAR-5M 的 one-vs-rest（OvR，一对多）10 分类把 10 个二分类任务拼成多列，$m=10$。
+  \item \fn{self.beta}：同为 $(N, m)$ 形状的 FP32 缓存，近似维护全局预测 $\bv = \Kmat \av$。初始化时 $\alpha$ 一般为 $0$，故 $\beta=0$；LogLoss 有非零初始化，会额外预建一次 \fn{beta}（\src{src/joker.py:117-120}）。
+\end{itemize}
+有了 $\bv \approx \Kmat\av$，预测新样本 $\xv$ 只需在支持向量集合 $\mathrm{SV}$（$|\alpha_i|$ 超过阈值的样本下标集）上计算 $\sum_{j \in \mathrm{SV}} k(\xv, \xv_j)\,\alpha_j$（\fn{_eval_fcn}，\src{src/joker.py:323-328}）。
+
+\subsection{RFF / Fastfood 近似路线：\fn{InexactJoker}（\fn{n_rff > 0}）}
+随机傅里叶特征（Random Fourier Features, RFF）把隐式特征映射换成显式的 $M$ 维向量：
+\begin{equation}
+  \psi(\xv) = \sqrt{\frac{2}{M}} \cos(\Wmat^\top \xv + \mathbf{b}) \in \Real^M,
+  \qquad K(\xv, \xv') \approx \psi(\xv)^\top \psi(\xv').
+  \label{eq:rff-feature}
+\end{equation}
+其中 $\Wmat \in \Real^{d \times M}$ 是随机频率矩阵，$\mathbf{b} \in [0, 2\pi)^M$ 是随机相位。把 $N$ 个样本的特征行堆叠成 $\Psimat \in \Real^{N \times M}$，就有 $\Kmat \approx \Psimat \Psimat^\top$。
+
+此时特征空间权重
+\begin{equation}
+  \thv_{\text{feat}} = \Psimat^\top \av \in \Real^{M \times m}
+  \label{eq:theta-feat}
+\end{equation}
+满足 $\Psimat \thv_{\text{feat}} = \Psimat \Psimat^\top \av \approx \Kmat \av$。$M$ 是人工设定的超参数（如 $M=100{,}000$），与样本数 $N$ 无关。\fn{InexactJoker} 直接维护 $(M, m)$ 的 $\thv_{\text{feat}}$，预测时计算 $\psi(\xv)\,\thv_{\text{feat}}$，无需保存支持向量或访问全部训练样本的核矩阵。
+
+\begin{caveatbox}[\fn{InexactJoker} 中 \fn{self.beta} 的身份切换]
+基类把 \fn{self.beta} 用作 $(N,m)$ 的 $\Kmat\av$ 缓存；\fn{InexactJoker} 为了复用基类的 \fn{_update_model} 等接口，在 \src{src/joker.py:489-491} 把它重新赋值为 $(n_{\text{features}}, n_{\text{target}}) = (M, m)$ 的全零张量，存放 $\thv_{\text{feat}}$。这一赋值带来三处直接后果：
+\begin{itemize}
+  \item 正则项写成 \texttt{0.\allowbreak{}5 * self.\allowbreak{}beta.\allowbreak{}square().\allowbreak{}sum()}，对应 $\frac12 \norm{\thv_{\text{feat}}}_F^2$（\src{src/joker.py:621}）；
+  \item 预测函数 \fn{_eval_fcn} 返回 \texttt{rff\_\allowbreak{}backend.forward(x, self.beta)}，即 $\psi(x)\,\thv_{\text{feat}}$（\src{src/joker.py:593-597}）；
+  \item \fn{fit} 仍会维护滑动平均 \fn{self.avg_beta}，但 \fn{InexactJoker._eval_fcn} 实际预测读取的是未平均的 \fn{self.beta}。
+\end{itemize}
+\end{caveatbox}
+
+\section{代码实际优化的对偶目标与五种损失}
+
+式 \eqref{eq:primal} 在代码中对应的对偶最小化目标写为关于 $\av$ 的函数：
+\begin{equation}
+  \min_{\av}\ \Phi(\av) := \frac{1}{2}\av^\top \Kmat \av + \sum_{i=1}^{N} d_i(\alpha_i),
+  \qquad \text{约束：逐元素 } l_i \le \alpha_i \le u_i.
+  \label{eq:dual-min}
+\end{equation}
+对每个样本，代码用 \texttt{criterion(alpha, y)} 计算二次项以外的目标部分 $d(\alpha, y)$，用 \fn{criterion.box(y)} 给出盒约束区间 $[l, u]$。验证函数 \fn{eval_primal_dual}（\src{src/joker.py:292-304}）计算原始目标 $\text{primal} = \sum \text{primal\_obj}(f, y) + \frac12\av^\top \bv$ 与对偶目标 $\text{dual} = -(\sum d(\alpha,y) + \frac12\av^\top\bv)$，两者之差（primal 减 dual）给出当前对偶间隙；在强对偶成立时，它也是原始目标次优性的上界。
+
+\begin{table}[htbp]
+\centering
+\caption{五种 criterion 在代码中的计算式与求解器元数据（实现见第 \ref{ch:criterion} 章）}
+\label{tab:criteria-overview}
+\small
+\begin{tabularx}{\linewidth}{L{2.85cm}L{4.2cm}Y L{2.9cm}}
+\toprule
+CLI 名称 / 类 & 原始损失项 $\ell$（\fn{primal_obj} 含 $c$） & \texttt{criterion(alpha, y)} 计算的 $d(\alpha, y)$ 合计 & \fn{box(y)} 区间与类型标志 \\
+\midrule
+\fn{mse} \newline \fn{MeanSquareError} & $\frac{c}{2}\sum (f_i - y_i)^2$ & $\frac{1}{2c}\norm{\av}_F^2 - \sum \alpha_i y_i$ & $(-\infty, \infty)$；\newline \texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic=True}，\fn{mu_low}$=1/c$ \\
+\fn{svm} \newline \fn{SquaredHinge} & $\frac{c}{2}\sum \max(0, 1 - y_i f_i)^2$ & $\frac{1}{2c}\norm{\av}_F^2 - \sum \alpha_i y_i$ & $y_i>0$ 时 $[0,\infty)$；$y_i<0$ 时 $(-\infty,0]$；\newline \texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic=True}，\fn{mu_low}$=1/c$ \\
+\fn{huber} \newline \fn{Huber} & $c\sum h_\delta(f_i - y_i)$ \newline（PyTorch \fn{huber_loss}） & 继承 \fn{SquaredHinge}：$\frac{1}{2c}\norm{\av}_F^2 - \sum \alpha_i y_i$ & $[-c\delta, c\delta]$（与 $y$ 无关）；\newline \texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic=True}，\fn{mu_low}$=1/c$ \\
+\fn{log} \newline \fn{LogLoss} & $c\sum \mathrm{softplus}(-y_i f_i)$ & 令 $t_i = \alpha_i y_i$：$\sum_i [t_i \ln t_i + (c - t_i)\ln(c - t_i)] + n_{\text{blk}} c \ln c$ & $t_i \in [\varepsilon, c_{\varepsilon}]$（代码变量 \fn{eps}, \fn{c_eps}，见 \ref{sec:logloss-code}）；\newline \texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic=False}，\fn{mu_low}$=4/c$ \\
+\fn{svr} \newline \fn{EpsInsensitive} & $c\sum \max(0, |f_i - y_i| - \varepsilon_{\text{ins}})$ & $\varepsilon_{\text{ins}}\sum |\alpha_i| - \sum \alpha_i y_i$ & $[-c, c]$；\newline \texttt{dual\_\allowbreak{}is\_\allowbreak{}quadratic=False}，\fn{mu_low=None} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{gpuprimer}[\fn{dual_is_quadratic} 与 \fn{mu_low} 控制的求解器分支]
+表 \ref{tab:criteria-overview} 最后两列的元数据直接决定内层求解器的路由：
+\begin{itemize}
+  \item \fn{dual_is_quadratic=True} 表示 $d(\alpha, y)$ 本身已是二次函数，二次化代理 QP 与真实块目标一致，外层二次化步数设为 \fn{n_sqp = 1}。LogLoss 则反复用当前点的二次泰勒模型逼近非二次目标，并按真实目标值筛选步长。
+  \item \fn{mu_low} 为正数时，求解器使用目标间隙证书 \fn{eps_cert} 提前停机（\ref{sec:eps-cert} 节）；\fn{mu_low=None}（如 SVR 分段线性项的二阶导为 $0$）使 \fn{minimize} 切换到 \fn{stop_mode="kkt"}，同时关闭 CUDA Graph。
+\end{itemize}
+\fn{SquaredHinge}、\fn{MeanSquareError}、\fn{Huber} 的对偶表达式同为 $\frac{1}{2c}\norm{\alpha}^2 - \alpha^\top y$，差别只在盒约束区间，三者在代码中因此共享继承关系。对分类标签 $y_i \in \{-1, +1\}$，SVM 约束 $y_i \alpha_i \ge 0$ 等价于按 $y_i$ 的符号限制 $\alpha_i$ 的取值区间。
+\end{gpuprimer}
+
+\section{外层块坐标下降的子问题}
+
+外层每一步选定样本下标集合 $B$（$|B| \le b$），固定其余块的系数 $\alpha_{-B}$，只优化 $z = \alpha_B \in \Real^{b \times m}$。把 $\frac12 \av^\top \Kmat \av$ 按 $B$ 与 $-B$ 两块展开，含 $\alpha_B$ 的部分是
+\[
+  \frac12 \alpha_B^\top \Kmat_{BB} \alpha_B + \alpha_B^\top \Kmat_{B,-B}\alpha_{-B},
+\]
+其余项与 $\alpha_B$ 无关。由于 $\Kmat_{B,:}\alpha = \Kmat_{BB}\alpha_B + \Kmat_{B,-B}\alpha_{-B}$，差值
+\[
+  \Kmat_{B,:}\alpha - \Kmat_{BB}\alpha_B = \Kmat_{B,-B}\alpha_{-B}
+\]
+恰好就是交叉线性项的系数。略去常数项后，块子问题写为
+\begin{equation}
+  \min_{l_B \le z \le u_B}\ F_B(z)
+  := d_B(z, y_B) + \inner{z}{K_{\text{grad\_rest}}} + \frac12 z^\top \Kmat_{BB} z,
+  \label{eq:block-objective}
+\end{equation}
+其中代码变量 \fn{K_grad_rest} 等于 $\Kmat_{B,-B}\alpha_{-B}$。若直接按定义计算 $\Kmat_{B,:}\alpha$，每一步都要遍历全部 $N$ 个样本算核值；引入全局缓存 $\bv = \Kmat\alpha$ 后，它退化为一次张量切片减法
+\[
+  \text{\fn{K_grad_rest}} = \beta_B - \Kmat_{BB}\alpha_B,
+\]
+而全局状态只需在块更新后用 $\beta \leftarrow \beta + K_{:,B}(\alpha_B^{\text{new}} - \alpha_B)$ 做一次增量刷新。
+
+式 \eqref{eq:block-objective} 把内存需求压到了 $O(b^2)$，但一个外层步仍要算一次全局状态更新 $K_{:,B}\Delta\alpha_B$、解一次 $b$ 维盒约束问题。第 \ref{ch:original} 章先看原始算法如何执行这两件事，以及旧代码为什么在 GPU 上慢下来。

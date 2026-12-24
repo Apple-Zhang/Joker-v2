@@ -1,0 +1,307 @@
+\chapter{RFF 后端与 Fastfood 实现：\fn{rff.py} 与 \fn{fastfood.py}}
+\label{ch:rff-fastfood}
+
+第 \ref{ch:joker-core} 章的 \fn{InexactJoker} 把 \fn{gram}、\fn{kgrad}、\fn{_update_beta} 和 \fn{_eval_fcn} 的大部分工作委托给两个后端：\src{src/kernels/rff.py}（182 行，\fn{ChunkedRFFBackend}）与 \src{src/kernels/fastfood.py}（70 行，\fn{Fastfood} 和 \fn{_fwht_torch}）。其中 Chunked RFF 承担生产路径：它把第 \ref{sec:rff-infra} 节的单遍四合一循环与 BF16 缓存落成预分配工作区和一次性配对状态；Fastfood 则用 Hadamard 变换生成结构化特征，走通用特征分支。
+
+\section{\fn{ChunkedRFFBackend}：构造器与缓冲分配}
+
+\subsection{初始化与参数规范化（\src{rff.py:9-38}）}
+构造器签名：
+\begin{lstlisting}
+def __init__(
+    self, kernel, dim, n_features, block_size, n_target,
+    device="cuda:0", m_chunk=16384, cache_cap_bytes=1 << 30,
+    workspace_rows=None, projection_precision="auto", allow_tf32=True,
+):
+\end{lstlisting}
+逐段看它的初始化顺序：
+
+\begin{enumerate}
+  \item \textbf{类型与参数校验}（第 23--32 行）：先用 \texttt{isinstance(kernel, (KeRBF, KeLaplace))} 检查核类型，不符抛 \fn{TypeError}。把 \texttt{n\_\allowbreak{}features, block\_\allowbreak{}size, n\_\allowbreak{}target} 转成 Python \fn{int}，\texttt{workspace\_\allowbreak{}rows = int(workspace\_\allowbreak{}rows or block\_\allowbreak{}size)}（若传 \fn{None} 或 0 则取 \fn{block_size}）。\texttt{self.m\_\allowbreak{}chunk = min(int(m\_\allowbreak{}chunk), self.n\_\allowbreak{}features)}——把分块宽度封顶到总特征数 $M$，如果 \fn{m_chunk} 小于 1 抛 \fn{ValueError}。这样即使调用者传了比 $M$ 还大的 \fn{m_chunk}（或把 $M$ 设得很小做测试），也能退化成单块不分块正常跑。
+  \item \textbf{生成 RFF 随机权重}（第 33 行）：调 \texttt{kernel.init\_\allowbreak{}inexact(dim, self.n\_\allowbreak{}features, inexact\_\allowbreak{}type="rff", device=self.device, dtype=torch.float32)}。这会调用底层核的 RFF 分支在 GPU 上生成 \fn{kernel.W}（形状 $(d, M)$，FP32）和 \fn{kernel.b}（形状 $(M,)$，FP32），以及一个基于 \fn{kernel.W} 的 lambda 特征映射。
+  \item \textbf{转置并释放原权重矩阵}（第 34--38 行）：
+    \begin{lstlisting}
+self.weight = kernel.W.T.contiguous()
+self.bias = kernel.b.contiguous()
+kernel.W = None
+kernel.b = self.bias
+kernel.apply_inexact_map = self.map
+self.scale = math.sqrt(2.0 / self.n_features)
+    \end{lstlisting}
+    为什么要做 \texttt{kernel.\allowbreak{}W.\allowbreak{}T.\allowbreak{}contiguous()} 把 $(d, M)$ 转成 $(M, d)$ 并且存成连续内存？
+    因为后面按特征维切 m-chunk 时，切的是 \texttt{self.weight[start:end]}（沿第 0 维切行区间），取出的是形状 $(w, d)$ 的连续行块。每次投影算的是 \texttt{torch.\allowbreak{}mm(x, self.\allowbreak{}weight[start:end].\allowbreak{}T, out=phase)}：左矩阵 \fn{x} 形状 $(rows, d)$，右矩阵 \texttt{self.\allowbreak{}weight[start:end].\allowbreak{}T} 是 $(d, w)$——对 $(w, d)$ 的行切片取 \fn{.T} 得到列连续的视图，cuBLAS 原生支持这种转置视图（SGEMM 的 \fn{op(B) = T} 模式），无需把 $(d, M)$ 矩阵按列分片再做跨步拷贝。转置拷贝完成后，把 \fn{kernel.W} 置为 \fn{None} \textbf{释放掉原来那份 $(d, M)$ 张量的显存引用}（因为 \texttt{kernel.\allowbreak{}W.\allowbreak{}T.\allowbreak{}contiguous()} 已经分配并拷贝了一份新的 $(M, d)$ 连续张量，不置 None 的话两份权重会同时常驻显存——在 $M=100{,}000, d=3072$ 下会让两份权重同时占用显存，多出 1.14 GiB。）。同时让 \texttt{kernel.b = self.bias}（同一个张量），并把 \texttt{kernel.apply\_\allowbreak{}inexact\_\allowbreak{}map} 指向本对象的 \fn{self.map} 方法——这样外部如果调 \texttt{kernel.apply\_\allowbreak{}inexact\_\allowbreak{}map(x)} 也会自动走到本后端的分块投影实现，而不是去访问已被置为 \fn{None} 的 \fn{kernel.W}。这一步同时消除了原 \fn{kernel.W} 被清空后外部回调访问失效引用的风险。
+  \item \texttt{self.scale = math.sqrt(2.0 / self.n\_\allowbreak{}features)}：Python 双精度浮点常数（例如 $M=100{,}000$ 时约为 $0.004472136$）。
+\end{enumerate}
+
+\subsection{投影精度选择与缓存容量判定（第 40--78 行）}
+精度选择代码：
+\begin{lstlisting}
+if projection_precision == "auto":
+    self.projection_tf32 = isinstance(kernel, KeRBF) and allow_tf32
+elif projection_precision == "tf32":
+    self.projection_tf32 = True
+elif projection_precision == "fp32":
+    self.projection_tf32 = False
+else:
+    raise ValueError(f"Unknown RFF projection precision: {projection_precision}")
+self.projection_precision = "tf32" if self.projection_tf32 else "fp32"
+\end{lstlisting}
+它只决定一个布尔量 \texttt{self.projection\_\allowbreak{}tf32}（控制 \texttt{torch.backends.cuda.matmul.allow\_\allowbreak{}tf32}），并派生出字符串属性 \texttt{self.projection\_\allowbreak{}precision}（\fn{"tf32"} 或 \fn{"fp32"}，供 \src{experiments.py} 写入结果 JSON 的 \texttt{rff\_\allowbreak{}projection\_\allowbreak{}precision\_\allowbreak{}actual} 字段）。注意显式指定 \fn{"tf32"} 时会无视 \fn{allow_tf32=False} 直接把 \fn{projection_tf32} 设为 \fn{True}（只有 \fn{"auto"} 分支看 \fn{allow_tf32}）。
+
+接下来是缓存和全部工作缓冲的预分配（第 49--78 行），用一张表列全它们的形状、dtype 和分配条件：
+
+\begin{table}[htbp]
+\centering
+\caption{\fn{ChunkedRFFBackend} 预分配的所有缓冲清单}
+\label{tab:rff-buffers}
+\small
+\begin{tabularx}{\linewidth}{L{2.8cm}L{4.2cm}L{2.2cm}Y}
+\toprule
+属性名 & 形状与 dtype & 分配条件 & 用途 \\
+\midrule
+\fn{self.psi_cache} & $(\text{block\_size}, M)$ BF16 & \texttt{cache\_\allowbreak{}enabled == True}，否则 \fn{None} & 跨整个当前训练块缓存全部 $M$ 个特征列（有界 cos 后的 BF16 值），供 \fn{update_theta} 免重投影复用 \\
+\fn{self.psi_fallback} & $(\text{block\_size}, m_{\text{chunk}})$ BF16 & \texttt{cache\_\allowbreak{}enabled == False} 时分配，否则 \fn{None} & 缓存关闭时仅提供当前 m-chunk 的 BF16 暂存给 Gram GEMM 使用（算完一个 chunk 即被下一个覆盖） \\
+\fn{self.phase} & $(\text{workspace\_rows}, m_{\text{chunk}})$ FP32 & 总是分配 & \fn{_project_chunk} 的输出缓冲（存 $XW^\top + b$ 的相位及 \fn{cos*scale} 结果） \\
+\fn{self.cross} & $(\text{workspace\_rows}, n_{\text{target}})$ FP32 & 总是分配 & \fn{forward_train} 和 \fn{forward} 的累加输出缓冲 \\
+\fn{self.cross_part} & 同 \fn{self.cross} & 总是分配 & 存放单个 m-chunk 的部分 cross（\fn{mm} 的 \fn{out} 目标） \\
+\fn{self.gram} & $(\text{block\_size}, \text{block\_size})$ FP32 & 总是分配 & \fn{forward_train} 的块 Gram 累加输出 \\
+\fn{self.gram_part} & 同 \fn{self.gram} & 总是分配 & 存放单个 m-chunk 的 Gram 部分和 \\
+\fn{self._cache_rows} & Python \fn{int}，初始 0 & 总是存在 & 记录 \fn{psi_cache} 当前装的是多少行的哪一次训练块特征（一次性配对标记） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+其中 \texttt{cache\_\allowbreak{}bytes = self.block\_\allowbreak{}size * self.n\_\allowbreak{}features * 2}（BF16 每元素 2 字节），\texttt{self.cache\_\allowbreak{}enabled = (cache\_\allowbreak{}bytes <= int(cache\_\allowbreak{}cap\_\allowbreak{}bytes))}。注意容量估算\textbf{只算了 \fn{psi_cache} 这一块}，没有把 \fn{phase}（256 MiB）或 \fn{weight}（1.14 GiB）算进缓存配额里——所以 \texttt{--psi-cache-cap-mib} 顾名思义只是 \fn{psi_cache} 的额度，不是整个 RFF 后端显存的总预算。
+
+\section{投影与 Gram 累加的私有辅助方法（\src{rff.py:80-90}）}
+
+\begin{lstlisting}
+def _project_chunk(self, x, start, end):
+    rows = x.size(0)
+    width = end - start
+    phase = self.phase[:rows, :width]
+    torch.mm(x, self.weight[start:end].T, out=phase)
+    phase.add_(self.bias[start:end]).cos_().mul_(self.scale)
+    return phase
+
+def _gram_accumulate(self, psi_mm, gram, gram_part):
+    torch.mm(psi_mm, psi_mm.T, out_dtype=torch.float32, out=gram_part)
+    gram.add_(gram_part)
+\end{lstlisting}
+
+\fn{_project_chunk} 的四个细节：
+\begin{enumerate}
+  \item \texttt{phase = self.\allowbreak{}phase[:rows, :width]}：从预分配缓冲切出一个 $(rows, width)$ 的视图。注意当 \fn{width} 是最后一个尾 m-chunk（例如 $1696$）时，这个视图在列方向只占 \fn{self.phase} 的前 $1696$ 列，行跨度仍然是 \fn{self.m_chunk}$=16384$（因为 \fn{self.phase} 的物理列数是固定的 16384，前面切列视图时 stride(0) 保持 16384 不变！）。PyTorch 的 \texttt{torch.\allowbreak{}mm(.\allowbreak{}.\allowbreak{}.\allowbreak{}, out=phase)} 和下面的逐元素原位操作都支持非紧凑步长（non-contiguous stride）的张量视图作为 \fn{out}——\fn{mm} 内部会处理输出 stride，不会写串行。读者唯一要记住的是：传出去的 \fn{phase} 行跨度是 16384 而不是 \fn{width}，但对外表现形状就是 $(rows, width)$，数学运算完全正确。
+  \item \texttt{torch.\allowbreak{}mm(x, self.\allowbreak{}weight[start:end].\allowbreak{}T, out=phase)}：要求 \fn{x} 必须是二维 FP32 CUDA 张量且列数等于 \fn{dim}（即 \fn{x} 的特征维度必须等于构造时传给 \fn{init_inexact} 的 \fn{dim}，外层保证传训练特征 \fn{x}）。结果相位写进 \fn{phase}。
+  \item \texttt{phase.add\_\allowbreak{}(self.bias[start:end]).cos\_\allowbreak{}().mul\_\allowbreak{}(self.scale)}：这是三个连续的原位张量方法链式调用：
+    \begin{itemize}
+      \item \texttt{phase.add\_\allowbreak{}(bias\_\allowbreak{}slice)}：把长度为 \fn{width} 的偏置向量原位加到 \fn{phase} 的每一行上（广播）；
+      \item \fn{.cos_()}：对上一步返回的同一个 \fn{phase} 张量原位计算余弦（\fn{cos_} 返回的还是 \fn{self}，所以可以链式往下调）；
+      \item \fn{.mul_(self.scale)}：原位乘上缩放因子 $\sqrt{2/M}$。
+    \end{itemize}
+    在 PyTorch eager 下，这一链会发射三个 CUDA elementwise kernel（add、cos、mul），全部在原地读写同一个 \fn{phase} 缓冲、不新建张量（这也是第 \ref{sec:results-cifar} 节 profiler 里看到几千个 elementwise kernel 的来源——因为这里没有用 Triton 把 bias+cos+scale 融合成一个 kernel，属于代码已经做到原位复用但还没做手写 kernel 融合的地方）。
+\end{enumerate}
+
+\fn{_gram_accumulate} 里 \texttt{torch.mm(psi\_\allowbreak{}mm, psi\_\allowbreak{}mm.T, out\_\allowbreak{}dtype=torch.float32, out=gram\_\allowbreak{}part)}：\fn{psi_mm} 是 \textbf{BF16} 张量（来自 \fn{psi_cache} 或 \fn{psi_fallback} 的切片视图），两个 BF16 矩阵相乘并通过 \texttt{out\_\allowbreak{}dtype=torch.float32} 指定输出/累加精度为 FP32，直接写进预分配的 FP32 \fn{gram_part}，再 \texttt{gram.add\_\allowbreak{}(gram\_\allowbreak{}part)} 累加进总 Gram。这样每个 m-chunk 的 Gram 部分积独立算出再相加，避免不同 m-chunk 的误差混在一个 BF16 累加器里。
+
+\section{\fn{forward_train}：单遍四合一循环逐行追踪（\src{rff.py:92-120}）}
+
+\begin{lstlisting}
+def forward_train(self, x, theta):
+    rows = x.size(0)
+    if rows > self.block_size or theta.size(1) != self.n_target:
+        raise ValueError("Training block exceeds the configured RFF buffers")
+    gram = self.gram[:rows, :rows]
+    gram_part = self.gram_part[:rows, :rows]
+    cross = self.cross[:rows]
+    cross_part = self.cross_part[:rows]
+    gram.zero_()
+    cross.zero_()
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = self.projection_tf32
+    try:
+        for start in range(0, self.n_features, self.m_chunk):
+            end = min(start + self.m_chunk, self.n_features)
+            phase = self._project_chunk(x, start, end)
+            if self.cache_enabled:
+                psi_mm = self.psi_cache[:rows, start:end]
+                psi_mm.copy_(phase)
+            else:
+                psi_mm = self.psi_fallback[:rows, : end - start]
+                psi_mm.copy_(phase)
+            self._gram_accumulate(psi_mm, gram, gram_part)
+            torch.mm(phase, theta[start:end], out=cross_part)
+            cross.add_(cross_part)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    self._cache_rows = rows if self.cache_enabled else 0
+    return gram, cross
+\end{lstlisting}
+
+逐行不跳步解释：
+\begin{itemize}
+  \item \textbf{入口保护}：要求 \fn{rows <= block_size}（因为 \fn{gram}、\fn{psi_cache} 等缓冲行数是按训练块宽 \fn{block_size} 分配的）以及 \texttt{theta.size(1) == self.n\_\allowbreak{}target}（列数必须匹配目标数）。不满足直接抛 \fn{ValueError}。注意这里\textbf{没有检查 \texttt{theta.size(0) == self.n\_\allowbreak{}features}}——默认调用者传正确的 \fn{theta}；若传错行数，会在 \fn{theta[start:end]} 处隐式变短导致 \fn{mm} 维度报错。
+  \item \textbf{切视图与清零}：从预分配缓冲中切出当前块需要的左上角视图（\fn{gram} 是 $(rows, rows)$，\fn{cross} 是 $(rows, n_{\text{target}})$）。只调用 \fn{gram.zero_()} 和 \fn{cross.zero_()} 清零累加器，\textbf{没有调用 \fn{gram_part.zero_()} 和 \fn{cross_part.zero_()}}！为什么？因为接下来每一轮循环里 \texttt{torch.mm(..., out=gram\_\allowbreak{}part)} 和 \texttt{torch.mm(..., out=cross\_\allowbreak{}part)} 都会把 \fn{gram_part} / \fn{cross_part} \textbf{整体覆盖写入}（\fn{torch.mm} 的 \fn{out} 是覆盖不是累加，累加是下一步 \texttt{gram.add\_\allowbreak{}(gram\_\allowbreak{}part)} 做的）——所以清零它们纯属多余，作者省掉了两次缓冲清零 kernel。省去这两个 kernel 可减少每轮的固定发射开销。
+  \item \textbf{保存并设置 TF32 开关}：把全局 \texttt{torch.backends.cuda.matmul.allow\_\allowbreak{}tf32} 存到局部变量 \fn{old_tf32}，改为 \texttt{self.projection\_\allowbreak{}tf32}。\fn{try ... finally} 确保即使循环里抛异常，全局 TF32 设置也一定恢复。
+  \item \textbf{循环内 5 个动作}（一次 m-chunk 循环完成）：
+\begin{enumerate}
+  \item \texttt{\_\allowbreak{}project\_\allowbreak{}chunk(x, start, end)}：FP32（或 TF32）算出 \fn{phase}；
+  \item 若缓存开启，取 \texttt{psi\_\allowbreak{}mm = self.psi\_\allowbreak{}cache[:rows, start:end]}（BF16 二维视图），执行 \texttt{psi\_\allowbreak{}mm.copy\_\allowbreak{}(phase)}——\fn{Tensor.copy_(src)} 自动处理 dtype 转换（FP32 $\to$ BF16）和形状拷贝；若缓存关闭，用 \texttt{psi\_\allowbreak{}fallback[:rows, :end-start]} 做同样的临时拷贝；
+  \item 调 \texttt{\_\allowbreak{}gram\_\allowbreak{}accumulate(psi\_\allowbreak{}mm, gram, gram\_\allowbreak{}part)}：用这份 BF16 \fn{psi_mm} 算 $B\times B$ Gram 部分积并加进 \fn{gram}（复用了刚拷进缓存的那份 BF16 数据，不用再把 \fn{phase} 单独转一次 BF16——\texttt{psi\_\allowbreak{}mm.copy\_\allowbreak{}(phase)} 顺便就完成了 BF16 转换，一物两用）；
+  \item \texttt{torch.mm(phase, theta[start:end], out=cross\_\allowbreak{}part)}：用\textbf{FP32} 的 \fn{phase} 和 FP32 的 \fn{theta[start:end]}（形状 $(\text{width}, m)$）算 cross 部分积（注意这里的 cross 是完整的 $\Psimat_B \thv_{\text{feat}}$，包含块内自作用项，后面外层会减 \fn{K_blk @ alpha_B}）；
+  \item \texttt{cross.add\_\allowbreak{}(cross\_\allowbreak{}part)} 累加进总 cross。
+\end{enumerate}
+  \item 循环结束（\fn{finally} 恢复 TF32）后：\texttt{self.\_\allowbreak{}cache\_\allowbreak{}rows = rows if self.cache\_\allowbreak{}enabled else 0}，然后 \textbf{return gram, cross}——返回的 \fn{gram, cross} 都是内部预分配缓冲的\textbf{视图}，不是新分配的 Tensor！
+\end{itemize}
+
+\begin{caveatbox}[返回内部视图对调用者的要求]
+因为 \fn{forward_train} 返回的是复用缓冲 \fn{self.gram} 和 \fn{self.cross} 的视图，所以下一次再调 \fn{forward_train} 会把上一轮的返回值内容\textbf{覆盖掉}。调用者（\fn{InexactJoker}）必须遵守“每次调用返回的 \fn{K_blk} 只在下一次 \fn{forward_train} 之前使用，若要跨块保存必须 \fn{clone()}”的约定。\texttt{InexactJoker.\_\allowbreak{}fit\_\allowbreak{}one\_\allowbreak{}block} 完全满足：\fn{K_blk} 在同一迭代内用完（算 \fn{K_grad_rest} 和解 QP）就被丢弃；\fn{_rff_cross} 也在第二段立刻减完 \fn{K_blk @ alpha} 转成新张量 \fn{K_grad_rest}，之后不再依赖 \fn{_rff_cross} 缓冲本身。这不会出错，但外部如果拿它缓存多块的 \fn{K_blk} 列表而不 clone 就会踩坑。
+\end{caveatbox}
+
+\section{\fn{update_theta}：缓存复用与回退重投影（\src{rff.py:141-165}）}
+\begin{lstlisting}
+def update_theta(self, theta, delta, x=None):
+    rows = delta.size(0)
+    use_cache = self.cache_enabled and self._cache_rows == rows
+    old_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = self.projection_tf32
+    try:
+        if use_cache:
+            delta_mm = delta.to(torch.bfloat16)
+        for start in range(0, self.n_features, self.m_chunk):
+            end = min(start + self.m_chunk, self.n_features)
+            if use_cache:
+                update = torch.mm(
+                    self.psi_cache[:rows, start:end].T,
+                    delta_mm,
+                    out_dtype=torch.float32,
+                )
+            else:
+                if x is None:
+                    raise RuntimeError("The training block is required when psi_cache is disabled")
+                phase = self._project_chunk(x, start, end)
+                update = torch.mm(phase.T, delta)
+            theta[start:end].add_(update)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old_tf32
+    self._cache_rows = 0
+\end{lstlisting}
+
+逐行要点：
+\begin{itemize}
+  \item \texttt{rows = delta.size(0)} 取 \fn{delta} 的行数（即本块样本数），判据 \texttt{use\_\allowbreak{}cache = self.cache\_\allowbreak{}enabled and self.\_\allowbreak{}cache\_\allowbreak{}rows == rows}。它检查的是缓存开启且缓存记录的行数等于当前 \fn{delta} 行数——由于调用顺序总是先 \fn{forward_train} 再 \fn{update_theta}，且行数在固定主块时相同，所以能命中缓存；若中间穿插了别的小块调用导致 \fn{_cache_rows} 被清 0 或不匹配，则自动走回退路径。
+  \item 缓存路径里 \texttt{delta\_\allowbreak{}mm = delta.to(torch.bfloat16)} 在循环外\textbf{只转换一次}（避免每个 m-chunk 重复转换同一份 \fn{delta}，这也是优化小习惯）。
+  \item 循环内缓存路径的 \texttt{torch.mm(..., out\_\allowbreak{}dtype=torch.float32)}：\textbf{没有传 \fn{out=...}}（因为 \fn{theta} 的每个 m-chunk 宽度是 \fn{width}，行数是 \fn{M} 方向的列段，每次输出形状 $(\text{width}, m)$ 且精度 FP32，作者选择让 \fn{mm} 返回新张量 \fn{update}，然后 \texttt{theta[start:end].add\_\allowbreak{}(update)}）——这与 \fn{forward_train} 中 \fn{out=cross_part} 预先分配复用的写法略有不同，缓存更新路径每个 m-chunk 会新分配一块很小的 \fn{update}（CIFAR 下为 $16384 \times 10 \times 4 = 655\ \text{KiB}$，由 PyTorch caching allocator 快速复用，开销极小）。
+  \item 回退路径里如果 \fn{x is None} 抛 \fn{RuntimeError}；否则重新调 \texttt{\_\allowbreak{}project\_\allowbreak{}chunk(x, start, end)}（\textbf{覆盖重写}了 \fn{self.phase} 缓冲）得到 FP32 \fn{phase}，用 \texttt{torch.\allowbreak{}mm(phase.\allowbreak{}T, delta)} 做 FP32 $\times$ FP32 GEMM 得到 \fn{update}（形状 $(width, m)$，\fn{phase.T} 是 $(width, rows)$ 乘 \fn{delta} $(rows, m)$）——注意此时 \fn{update} 是严格 FP32 特征算的（如果 \fn{projection_tf32} 为 True 则投影为 TF32），精度比 BF16 缓存路径更高，代价是多算了一次投影。
+  \item 无论走哪条分支，函数末尾都把 \texttt{self.\_\allowbreak{}cache\_\allowbreak{}rows = 0}。这就是第 \ref{ch:infra} 章讲过的“一次性配对令牌”清零，防止跨块误用旧缓存。单测 \texttt{test\_\allowbreak{}rff\_\allowbreak{}cache\_\allowbreak{}cap\_\allowbreak{}recomputes\_\allowbreak{}update} 专门把 \fn{cache_cap_bytes} 设为 0，验证了 \texttt{cache\_\allowbreak{}enabled=False}、\fn{psi_cache is None}、以及回退重投影后 \fn{theta} 更新结果与 FP64 golden 的相对误差 $<10^{-3}$。
+
+  \begin{shapebox}[精度核对：缓存路径与回退路径的精度差异有多小？]
+  单测 \src{tests/test_rff_streaming.py:22-55} 在参数化 \texttt{(rbf, auto), (rbf, fp32), (lap, fp32), (lap, tf32)} 四种配置下，用默认缓存开启路径测试了 \fn{update_theta} 对 FP64 golden 的误差，要求三项（Gram、cross、theta 更新）相对 L2 误差都 \textbf{$< 10^{-3}$}（实测大约 $10^{-4}$ 量级）。而 \texttt{benchmarks/check\_\allowbreak{}rff\_\allowbreak{}accuracy.py} 的 CIFAR 大配置实测中，\texttt{theta\_\allowbreak{}update\_\allowbreak{}rel\_\allowbreak{}l2} 在 FP32 投影下为 $3.95 \times 10^{-5}$，说明 BF16 缓存特征做 $\thv$ 更新的误差仍处于 $10^{-5}$ 量级。
+  \end{shapebox}
+\end{itemize}
+
+\section{\fn{forward} 与 \fn{map}（\src{rff.py:122-182}）}
+
+\subsection{评估用 \fn{forward}（第 122--139 行）}
+跟 \fn{forward_train} 对比，\fn{forward} 只保留“评估预测”必需的计算：
+\begin{itemize}
+  \item 入口检查 \texttt{rows > self.workspace\_\allowbreak{}rows}（而不是 \fn{block_size}！因为工作缓冲 \fn{self.phase} 和 \fn{self.cross} 的行数是按 \fn{workspace_rows} 分配的，可以容纳比训练块 \fn{b=2048} 更大的评估块 \fn{eval_blksz=4096}）。这就是为什么 \fn{InexactJoker} 传 \texttt{workspace\_\allowbreak{}rows=max(opt\_\allowbreak{}blksz, eval\_\allowbreak{}blksz)} 的设计原因——让评估时能用 4096 行的大块流式推理，减少分块次数。
+  \item 不触碰 \fn{self.gram}、\fn{gram_part}、\fn{psi_cache}、\fn{psi_fallback}，也\textbf{不更新 \fn{_cache_rows}}！这意味着在训练中途穿插调用 \fn{predict} 做验证时，评估过程不会污染训练用的 \fn{gram} 或 \fn{psi_cache}，也不会改写 \fn{_cache_rows} 状态（不过 \fn{self.phase} 和 \fn{self.cross} 会被评估覆盖，但因为训练循环此刻在同步 Python 代码里、当前训练块早已算完并进入下一阶段，所以互不冲突）。
+  \item 循环内只做 \fn{_project_chunk} + \texttt{mm(phase, theta\_\allowbreak{}chunk, out=cross\_\allowbreak{}part)} + \fn{cross.add_}，返回 \fn{cross}（视图）。
+\end{itemize}
+
+\subsection{完整映射 \fn{map}（第 167--182 行）}
+\fn{map(x)} 是公开接口（构造时被赋给了 \texttt{kernel.apply\_\allowbreak{}inexact\_\allowbreak{}map}）：
+\begin{lstlisting}
+x = x.to(device=self.device, dtype=torch.float32)
+result = torch.empty((x.size(0), self.n_features), dtype=torch.float32, device=self.device)
+... # try/finally 保护 TF32 开关
+for start in range(0, self.n_features, self.m_chunk):
+    end = min(start + self.m_chunk, self.n_features)
+    phase = torch.mm(x, self.weight[start:end].T)     # 每次新分配 FP32 phase
+    phase.add_(self.bias[start:end]).cos_().mul_(self.scale)
+    result[:, start:end].copy_(phase)                  # 拷入大矩阵对应列段
+return result
+\end{lstlisting}
+它返回一个完整的 $(n_x, M)$ FP32 特征矩阵（不再复用 \fn{self.phase} 缓冲，因为列宽最大到 $M$，用独立的 \fn{result} 拼接列段）。代价是显存要装得下整块 $(n_x, M)$ 特征。因此它只在外部用户显式调用 \fn{model.feature(x)}（基类 \fn{feature} 方法在 \fn{rff_backend} 分支下 \texttt{InexactJoker.\_\allowbreak{}eval\_\allowbreak{}fcn} 并不会调它）时才有用，训练和预测热路径都不走它。
+
+\section{\fn{fastfood.py} 逐行实现（第 1--70 行）}
+Fastfood 相关代码很短但数学符号多，我们按函数逐一拆解。
+
+\subsection{可选 CUDA Hadamard 包导入与 \fn{_fwht_torch}（第 5--24 行）}
+第 5--8 行用 \texttt{try: from fast\_\allowbreak{}hadamard\_\allowbreak{}transform import hadamard\_\allowbreak{}transform except ImportError: hadamard\_\allowbreak{}transform = None} 尝试导入 CUDA 融合 Walsh--Hadamard 变换库；没安装就把全局变量 \fn{hadamard_transform} 设为 \fn{None}。
+
+\fn{_fwht_torch(x)} 是纯 PyTorch 的张量蝶形（butterfly）Walsh--Hadamard 变换（FWHT），输入 \fn{x} 最后一维长度 $n$ 必须是 2 的幂（第 13 行检查 条件 $n < 1$ 或 $n \mathbin{\&} (n-1) \ne 0$ 时抛 \fn{ValueError}，用位运算 $n \mathbin{\&} (n-1) = 0$ 判断 2 的幂）。它计算的是\textbf{未归一化}的 Hadamard 变换 $y = H_n x^\top$（满足 $H_n^2 = n I$，即变换两次乘回 $n$，变换矩阵元素全是 $\pm 1$，不带 $1/\sqrt{n}$ 因子——所以测试 \texttt{test\_\allowbreak{}torch\_\allowbreak{}fwht\_\allowbreak{}matches\_\allowbreak{}scipy} 直接跟 \texttt{x.\allowbreak{}numpy() @ scipy.\allowbreak{}linalg.\allowbreak{}hadamard(8)} 比对！）。
+
+代码核心循环（第 15--24 行）：
+\begin{lstlisting}
+y = x.clone()
+h = 1
+while h < n:
+    z = y.reshape(*x.shape[:-1], n // (2 * h), 2, h)
+    a = z[..., 0, :].clone()
+    b = z[..., 1, :].clone()
+    z[..., 0, :] = a + b
+    z[..., 1, :] = a - b
+    h *= 2
+return y
+\end{lstlisting}
+代入 $n=4$ 可以直接看清两轮蝶形变换的索引结构：
+\begin{itemize}
+  \item 初始 $y = [y_0, y_1, y_2, y_3]$。
+  \item \textbf{第 1 轮 \fn{h=1}}：reshape 成 $(2, 2, 1)$（两对相邻元素）。\fn{a} 取每对第一个 $[y_0, y_2]$，\fn{b} 取每对第二个 $[y_1, y_3]$；把第一位置写成 \fn{a+b} = $[y_0+y_1, y_2+y_3]$，第二位置写成 \fn{a-b} = $[y_0-y_1, y_2-y_3]$。所以 \fn{y} 变为 $[y_0+y_1,\ y_0-y_1,\ y_2+y_3,\ y_2-y_3]$。这里 \fn{clone()} 是必须的：如果 \fn{a} 只是视图，先写 \texttt{z[..., 0, :] = a + b} 后 \fn{a} 指向的旧值已被覆盖，再算 \fn{a-b} 就会读到已覆盖的值（\fn{clone()} 显式切断这一读写别名）。
+  \item \textbf{第 2 轮 \fn{h=2}}：reshape 成 $(1, 2, 2)$，把前半段长度为 2 的块 $[u_0, u_1]$ 和后半段块 $[u_2, u_3]$ 做 \fn{a+b, a-b}，得到最终
+    \[
+      [ (y_0+y_1)+(y_2+y_3),\ (y_0-y_1)+(y_2-y_3),\ (y_0+y_1)-(y_2+y_3),\ (y_0-y_1)-(y_2-y_3) ]
+    \]
+    这正是 $4 \times 4$ 标准 Hadamard 矩阵乘向量的结果！每轮只做加法和减法，复杂度 $O(n \log_2 n)$，没有任何乘法。总循环 $\log_2 n$ 轮，每轮 \fn{reshape} 视图加若干索引写回，在 GPU 上会启动若干个 elementwise kernel（所以如果有专用 CUDA \texttt{fast\_\allowbreak{}hadamard\_\allowbreak{}transform} 包就快得多）。
+\end{itemize}
+
+\subsection{\fn{Fastfood} 类初始化与变换（第 27--70 行）}
+构造器 \texttt{\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(self, input\_\allowbreak{}dim, dim\_\allowbreak{}multiplier, sigma, transform\_\allowbreak{}type="fft", device="cpu", dtype=torch.float64)}：
+\begin{itemize}
+  \item 输出维度 \texttt{self.output\_\allowbreak{}dim = input\_\allowbreak{}dim * dim\_\allowbreak{}multiplier}（\fn{transform_type} 参数被接收后未保存也未使用，说明实现固定采用 Hadamard 结构）。
+  \item \fn{self.B}：长度为 \fn{output_dim} 的随机 $\pm 1$ 向量，写法 \texttt{(torch.\allowbreak{}rand(.\allowbreak{}.\allowbreak{}.\allowbreak{}) * 2 - 1).\allowbreak{}sign()}（\fn{rand} 在 $[0,1)$ 取值，乘 2 减 1 落在 $[-1, 1)$，再经 \fn{sign()} 得 $-1$ 或 $+1$；由于 \fn{rand} 能取到精确 $0$，此时 \fn{sign(0)=0} 会偶发产生一个 $0$ 元素，代码未做额外替换保护）。
+  \item \fn{self.P}：\fn{dim_multiplier} 个长度为 \fn{input_dim} 的随机置换索引列表（每个用 \texttt{torch.randperm(input\_\allowbreak{}dim, device=device)} 生成——注意放在 GPU 上，因为后面 \fn{z[:, self.P[i]]} 要对 GPU 张量 \fn{z} 做按列高级索引，索引必须在同设备）。
+  \item \fn{self.G}：长度为 \fn{output_dim} 的标准正态向量 \fn{torch.randn(...)}。
+  \item \fn{self.S}（Chi 分布缩放向量，第 38--45 行）：
+    \begin{lstlisting}
+chi = gammaincinv(input_dim / 2, np.random.rand(self.output_dim))
+chi = np.sqrt(chi * 2)
+for i in range(dim_multiplier):
+    start = i * input_dim
+    end = start + input_dim
+    norm = np.linalg.norm(self.G[start:end].detach().cpu().numpy())
+    chi[start:end] /= max(norm, 1e-30)
+self.S = torch.from_numpy(chi).to(device=device, dtype=dtype)
+    \end{lstlisting}
+    这里 \fn{gammaincinv(a, p)} 是 SciPy 的不完全 Gamma 函数逆（在自由度为 $2a$ 的卡方分布中：若 $X \sim \chi^2_{2a}$，则 $P(\frac12 X \le q) = \text{gammainc}(a, q)$，所以 \texttt{gammaincinv(d/2, u)} 给出 $u$ 分位数对应的 $q$，乘 2 开根号 \fn{sqrt(chi*2)} 后得到的就是卡方分布 $\chi^2(d)$ 的随机分位数半径！）。再用它除以每段 \fn{G} 的欧氏范数 \fn{norm}，相当于把高斯向量 \fn{G} 的方向与卡方随机长度组合起来（\fn{G_block * S_block} 的整体幅度服从期望的 $\chi_d$ 分布），同时 \fn{np.random.rand} 用的是 NumPy 全局 RNG（这就是为什么单测 \texttt{test\_\allowbreak{}fastfood\_\allowbreak{}shape\_\allowbreak{}and\_\allowbreak{}determinism} 同时 seed 了 \texttt{torch.manual\_\allowbreak{}seed(4)} 和 \fn{np.random.seed(4)}——两个随机源都影响 Fastfood 参数！）。
+  \item \fn{self.phase}：$[0, 2\pi)$ 均匀随机相位。
+\end{itemize}
+
+前向 \fn{do_fastfood(x)}（第 53--66 行）：
+\begin{lstlisting}
+x = x.to(device=self.device, dtype=torch.float32)
+res = torch.empty(x.size(0), self.output_dim, device=x.device, dtype=torch.float32)
+for i in range(self.dim_multiplier):
+    start = i * self.input_dim
+    end = start + self.input_dim
+    z = x * self.B[start:end]
+    z = self._fwht(z)
+    z = z[:, self.P[i]]
+    z = z * self.G[start:end]
+    z = self._fwht(z)
+    z = z * self.S[start:end]
+    res[:, start:end] = z
+return res.to(self.dtype) / (self.sigma * np.sqrt(self.output_dim))
+\end{lstlisting}
+\begin{itemize}
+  \item 先把输入 \fn{x} 强制转为 FP32（即使外层传了 FP64 进来，计算都在 FP32 做，最后返回时才 \fn{.to(self.dtype)} 转回声明的输出 dtype——在 \fn{KeRBF.init_inexact} 中 \fn{Fastfood} 的 \fn{dtype} 被硬编码传成 \fn{torch.float32}，所以输出就是 FP32）。
+  \item 对每个 \fn{input_dim} 宽的小块依次做：乘符号 \fn{B} $\to$ Hadamard 变换 $\to$ 随机置换 \fn{P[i]} $\to$ 乘高斯 \fn{G} $\to$ Hadamard 变换 $\to$ 乘缩放 \fn{S}。
+  \item 最后除以 \texttt{self.sigma * np.sqrt(self.output\_\allowbreak{}dim)}（其中 \fn{sigma} 由外层传 \fn{(1/(2*gamma))**0.5}，模拟高斯谱的带宽缩放），返回结果。
+\end{itemize}
+\texttt{apply\_\allowbreak{}feature\_\allowbreak{}map(x)}（第 68--70 行）：\texttt{z = self.do\_\allowbreak{}fastfood(x)} 后返回 \texttt{torch.cos(z + self.phase) * np.sqrt(2.0 / self.output\_\allowbreak{}dim)}——和 RFF 一样最后套 \fn{cos} 并乘 $\sqrt{2/M_{\text{out}}}$，只是相位在 \fn{cos} 内部加上。注意它的随机参数 \fn{B, P, G, S, phase} 一旦在构造器生成后就固定不变（\fn{apply_feature_map} 多次调用结果确定一致，单测已验证），且它输出维度是 \fn{self.output_dim} 而不一定等于最初请求的 \fn{n_features}（第 \ref{ch:data-prefetch} 章已指出非整除隐患）。
+
+\fn{_fwht(self, x)}（第 48--51 行）根据 \texttt{hadamard\_\allowbreak{}transform is not None and x.is\_\allowbreak{}cuda} 决定调外部 CUDA 库（传 \fn{scale=1.0} 表示不做 $1/\sqrt{n}$ 归一化，与 \fn{_fwht_torch} 语义一致）还是回退纯 PyTorch \fn{_fwht_torch}。两条分支的尺度约定完全一致，这也是单测通过的前提。
+
+精确核与随机特征两条核后端路线都已落实到代码。模型、预取、核算子和求解器各自就位之后，还需要一条从磁盘 NPZ 文件、命令行参数到训练循环与 JSON 落盘的装配线——这正是第 \ref{ch:task-cli} 章的内容。

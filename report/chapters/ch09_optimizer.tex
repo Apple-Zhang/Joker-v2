@@ -1,0 +1,427 @@
+\chapter{优化器与 DW-ADMM 实现：\fn{src/optim/}}
+\label{ch:optimizer}
+
+第 \ref{ch:criterion} 章提供的盒边界、对角曲率与元数据在这里进入求解流程。优化器模块按“上层代理构造与接受筛选”和“底层盒 QP 迭代引擎”分成两个层次，分布在三个文件中：
+\begin{itemize}
+  \item \texttt{src/optim/\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}.py}（8 行）：导出符号并实现工厂 \texttt{make\_\allowbreak{}optimizer(name="superadmm", **kwargs)}——当 \fn{name} 是 \fn{"admm"} 或 \fn{"superadmm"} 时返回 \texttt{SuperADMMOptimizer(**kwargs)}，其他名字直接抛 \fn{ValueError}（提示 Joker-v2 块子问题使用 superadmm 及其别名 admm）。
+  \item \src{src/optim/admm.py}（151 行）：定义外层二次化/SQP 包装器 \fn{SuperADMMOptimizer}、Gram 矩阵物化辅助函数和无约束 KRR 的 Cholesky 求解函数。
+  \item \src{src/optim/superadmm_qp.py}（733 行）：核心底层实现，包含 PCG 家族（自适应 \texttt{pcg\_single}/\texttt{pcg\_batch} 与固定步 \texttt{\_fixed\_pcg}）、配置类 \fn{SuperADMMConfig}、证书计算 \texttt{compute\_eps\_cert}、eager 求解器 \texttt{\_solve\_eager}、CUDA Graph 求解器 \fn{GraphedDWADMM}、尾块 Cholesky 求解器 \texttt{solve\_\allowbreak{}cholesky\_\allowbreak{}box\_\allowbreak{}qp} 和顶层路由函数 \texttt{superadmm\_box\_qp}。
+\end{itemize}
+
+上层 \src{admm.py} 把 \fn{criterion} 转成二次代理 QP 并用真实目标值筛选更新；底层 \src{superadmm_qp.py} 专注求解“二次项 + 盒约束”子问题，围绕 PCG、动态权重和 CUDA Graph 组织计算。
+
+\section{外层包装器：\fn{src/optim/admm.py}}
+
+\subsection{\texttt{\_materialize\_gram} 与 \texttt{solve\_unconstrained\_cholesky}（第 13--33 行）}
+常量 \texttt{\_\allowbreak{}GRAM\_\allowbreak{}BYTES\_\allowbreak{}CAP = 1 << 30}（即 $2^{30}$ 字节 $=1\ \text{GiB}$）是物化矩阵的最大字节阈值。
+
+\texttt{\_\allowbreak{}materialize\_\allowbreak{}gram(K\_\allowbreak{}blk, n, dtype, device)} 的规则（第 16--24 行）：
+\begin{enumerate}
+  \item 若 \texttt{isinstance(K\_\allowbreak{}blk, torch.Tensor)} 已经是 Tensor，原样直接返回（不做任何拷贝）；
+  \item 若不是 Tensor（例如 \texttt{KernelMatvecOperator} 或 callable），计算 \texttt{n * n * element\_size} 字节数，若超过 1 GiB 则不物化、原样返回 \texttt{K\_blk}（注意：返回非 Tensor 后进入 \texttt{superadmm\_box\_qp} 会因 \texttt{isinstance(K, Tensor)} 检查而报 \fn{TypeError}——所以这只是一个“尽量不撑爆显存”的前置判断，真正要跑 \fn{superadmm} QP 求解器仍必须让块矩阵不超过 1 GiB 或上游直接给 Tensor；当前 \fn{Joker.gram} 非 Flash 时给的是 \texttt{KernelMatvecOperator}，$b=2048$ FP32 只有 16 MiB 所以总能通过）；
+  \item 未超过阈值时，读取对象的 \fn{.dense} 属性（用 \texttt{getattr(K\_\allowbreak{}blk, "dense", None)}），有则调用返回稠密矩阵，没有则原样返回。
+\end{enumerate}
+
+\texttt{solve\_\allowbreak{}unconstrained\_\allowbreak{}cholesky(K, Y, extra\_\allowbreak{}diag)}（第 27--33 行）：
+\begin{lstlisting}
+def solve_unconstrained_cholesky(K, Y, extra_diag):
+    if not isinstance(K, torch.Tensor):
+        return torch.linalg.solve(K(Y), Y)
+    Q = K.clone()
+    Q.diagonal().add_(extra_diag[:, 0])
+    factor = torch.linalg.cholesky(Q)
+    return torch.cholesky_solve(Y, factor)
+\end{lstlisting}
+\begin{itemize}
+  \item 若 \fn{K} 不是 Tensor，退回 \texttt{torch.\allowbreak{}linalg.\allowbreak{}solve(K(Y), Y)}（兼容分支；当前主路径传入的 \fn{K} 均为 Tensor）。
+  \item 若是 Tensor，先执行 \fn{Q = K.clone()} 再改对角线：外层 \fn{Joker._fit_one_block} 在调用前已把 \texttt{K\_blk} 保存在局部变量中，若原地执行 \texttt{K.diagonal().add\_(\allowbreak{}...)} 会产生外部张量被改写的副作用；\fn{clone()} 使对角线修改只作用于局部副本。
+  \item \texttt{Q.diagonal().add\_\allowbreak{}(extra\_\allowbreak{}diag[:, 0])}：取 \fn{Q} 的主对角线视图，把 \texttt{extra\_diag}（即 \fn{hessian}，形状 $(b, m)$）的第 0 列 \texttt{extra\_diag[:, 0]}（形状 $(b,)$）加进去——得到 $Q = \Kmat_{BB} + \frac1c I$（MSE 的 Hessian 是 $1/c$）。
+  \item \texttt{torch.\allowbreak{}linalg.\allowbreak{}cholesky(Q)} 做对称正定 Cholesky 分解 $Q = L L^\top$ 得因子 \fn{factor}；\texttt{torch.cholesky\_\allowbreak{}solve(Y, factor)} 高效回代解出 $Q X = Y$ 的解 $X$（形状 $(b, m)$，多右端一次解完）。单测 \texttt{test\_\allowbreak{}unconstrained\_\allowbreak{}krr\_\allowbreak{}matches\_\allowbreak{}dense\_\allowbreak{}cholesky} 验证它与 \texttt{torch.\allowbreak{}linalg.\allowbreak{}solve(K + 0.\allowbreak{}5*I, Y)} 在 FP64 下完全吻合。
+\end{itemize}
+
+\subsection{\fn{SuperADMMOptimizer} 类（第 36--151 行）}
+\subsubsection{构造器与配置组装（第 37--67 行）}
+签名参数：\texttt{kkt\_\allowbreak{}tol=1e-6, admm\_\allowbreak{}max\_\allowbreak{}iter=60, eps\_\allowbreak{}abs=1e-8, eps\_\allowbreak{}rel=0.0, cg\_\allowbreak{}tol=0.25, cg\_\allowbreak{}max\_\allowbreak{}iter=10, collect\_\allowbreak{}stats=False, main\_\allowbreak{}block\_\allowbreak{}size=None, verbose=False, **kwargs}。
+
+注意一个默认值对比：\texttt{\_\_init\_\_} 形参里写的是 \texttt{cg\_max\_iter=10}、\texttt{admm\_max\_iter=60}，与 \fn{SuperADMMConfig} 默认一致；\fn{minimize} 的形参默认 \texttt{max\_iter=50}（这是 SQP 外循环次数 \texttt{n\_sqp} 的默认值，只有直接手动调用 \fn{minimize} 且不传 \texttt{max\_iter} 的非二次损失才会用到；外层 \fn{Joker} 永远显式传 \texttt{max\_\allowbreak{}iter=max\_\allowbreak{}iter\_\allowbreak{}subprob}，生产 CLI 默认 \texttt{max\_iter\_subprob} 规范化为 1）。
+
+构造器先创建基础 \texttt{self.admm\_\allowbreak{}config = SuperADMMConfig(max\_\allowbreak{}iter=admm\_\allowbreak{}max\_\allowbreak{}iter, eps\_\allowbreak{}abs=..., ..., keep\_\allowbreak{}history=False, collect\_\allowbreak{}stats=collect\_\allowbreak{}stats)}，然后遍历额外 \fn{**kwargs} 里的所有键值：只要 \texttt{hasattr(self.admm\_\allowbreak{}config, key)} 就用 \fn{setattr} 写进配置对象（例如 CLI 传来的 \texttt{cg\_steps}, \fn{window}, \texttt{stop\_mode}, \texttt{eps\_target}, \fn{rbound}, \fn{rho0}, \fn{sigma}, \fn{guard}, \fn{alpha}, \texttt{use\_graph}, \texttt{compile\_pcg} 都是这样通过 \fn{kwargs} 流入 \texttt{admm\_config} 的！不在 \fn{SuperADMMConfig} 字段里的键会被静默忽略——比如第 \ref{ch:criterion} 章提到的 \texttt{box\_mode} 传进来也不会出现在 \texttt{admm\_config} 里，单测 \texttt{test\_\allowbreak{}legacy\_\allowbreak{}trust\_\allowbreak{}region\_\allowbreak{}flags\_\allowbreak{}are\_\allowbreak{}accepted\_\allowbreak{}but\_\allowbreak{}not\_\allowbreak{}forwarded} 专门验证了这一点）。
+
+初始化 \texttt{self.last\_call = \{\}}（记录上一次 \fn{minimize} 的统计摘要）和 \texttt{self.\allowbreak{}graph\_cache = \{\}}（跨外层步缓存 CUDA Graph 对象的字典）。
+
+\subsubsection{三个静态辅助方法（第 69--79 行）}
+\begin{lstlisting}
+@staticmethod
+def _quadratic_rhs(alpha, grad_f, hessian, K_grad_rest):
+    return hessian * alpha - grad_f - K_grad_rest
+
+@staticmethod
+def _block_objective(criterion, K, K_grad_rest, alpha, y):
+    return (
+        criterion(alpha, y)
+        + (alpha * K_grad_rest).sum(dim=0)
+        + 0.5 * (alpha * (K @ alpha)).sum(dim=0)
+    )
+\end{lstlisting}
+\begin{itemize}
+  \item \texttt{\_quadratic\_rhs} 算的是二次模型 $\frac12 z^\top \bar{Q} z - Y^\top z$ 中的右端常数矩阵 \fn{Y}，其中 $\bar{Q} = \Kmat_{BB} + \diag(h)$，公式为 $Y = h \odot \alpha - \nabla d(\alpha, y) - K_{\text{grad\_rest}}$。
+\end{itemize}
+  \textbf{它为什么能消除一次重复块 matvec？} 看二次化推导的代码对应关系：梯度在 $\alpha$ 处是 \texttt{g = grad\_\allowbreak{}f + K\_\allowbreak{}grad\_\allowbreak{}rest + K\_\allowbreak{}blk @ alpha}，Newton 型二次模型的右端常数满足 $Q \alpha - Y = \text{梯度}$（保证模型梯度在 $\alpha$ 点等于真实梯度），所以 $Y = \bar{Q}\alpha - g = (\Kmat_{BB}\alpha + h\alpha) - (g + K_{\text{grad\_rest}})$？仔细算符号：
+  \[
+    \bar{Q}\alpha - g = (\Kmat_{BB}\alpha + h \odot \alpha) - (\text{grad\_f} + K_{\text{grad\_rest}} + \Kmat_{BB}\alpha) = h \odot \alpha - \text{grad\_f} - K_{\text{grad\_rest}}.
+  \]
+  $\Kmat_{BB}\alpha$ 一项在代数上\textbf{正负抵消}了！代码直接写抵消后的最简式，既少做一次 $b \times b$ 的 \texttt{K\_blk @ alpha}，又避免大数相减的浮点抵消误差。单测 \texttt{test\_\allowbreak{}rhs\_\allowbreak{}eliminates\_\allowbreak{}duplicate\_\allowbreak{}block\_\allowbreak{}matvec}（\texttt{tests/test\_\allowbreak{}outer\_\allowbreak{}optimizer.py:13-27}）专门构造了 $(K\alpha + h\alpha) - (\text{grad\_f} + K_{\text{grad\_rest}} + K\alpha)$ 验证两者数值相等。进一步对 MSE/Huber/SVM（二次对偶损失），\fn{hessian = 1/c}、\texttt{grad\_f = alpha/c - y}，代入得 \texttt{Y = alpha/c - (alpha/c - y) - K\_\allowbreak{}grad\_\allowbreak{}rest} $= y - \texttt{K\_grad\_rest}$——与当前 $\alpha$ 完全无关的常数！
+\begin{itemize}
+  \item \texttt{\_block\_objective} 计算式 \eqref{eq:block-objective} 的真实块目标 $F_B(\alpha)$：\texttt{criterion(alpha, y)} 返回形状 $(m,)$（沿样本维求和过的向量），加上 \texttt{(alpha * K\_\allowbreak{}grad\_\allowbreak{}rest).sum(dim=0)}（$K_{\text{grad\_rest}}^\top \alpha$ 按列内积），再加 \texttt{0.\allowbreak{}5 * (alpha * (K @ alpha)).\allowbreak{}sum(dim=0)}（$\frac12 \alpha^\top K \alpha$ 按列内积）。返回形状 $(m,)$ 的张量（每一列目标对应一个目标函数值）。
+\end{itemize}
+
+\subsubsection{\fn{minimize} 主方法逐行（第 81--151 行）}
+\begin{lstlisting}
+alpha = alpha_init
+K_blk = _materialize_gram(K_blk, alpha.size(0), alpha.dtype, alpha.device)
+lower, upper = criterion.box(y)
+box_lower, box_upper = lower, upper
+config = self.admm_config
+if "admm_max_iter" in kwargs:
+    config = SuperADMMConfig(**{... 复制所有字段，仅改 max_iter ...})
+if criterion.mu_low is None and config.stop_mode == "eps_cert":
+    config = replace(config, stop_mode="kkt", use_graph=False)
+n_sqp = 1 if criterion.dual_is_quadratic else max_iter
+last_res = None
+sweeps = 0
+pcg_iters = 0
+for _ in range(n_sqp):
+    grad_f = criterion.grad(alpha, y)
+    hessian = criterion.hess(alpha, y)
+    Y = self._quadratic_rhs(alpha, grad_f, hessian, K_grad_rest)
+    if criterion.box_kind == "unconstrained":
+        candidate = solve_unconstrained_cholesky(K_blk, Y, hessian)
+        last_res = None
+    else:
+        last_res = superadmm_box_qp(
+            K_blk, Y, box_lower, box_upper, X0=alpha,
+            config=config, extra_diag=hessian, mu_low=criterion.mu_low,
+            graph_cache=self.graph_cache, main_block_size=self.main_block_size,
+        )
+        sweeps += last_res.n_iter
+        pcg_iters += last_res.n_pcg_iters_total
+        candidate = getattr(last_res, "Z_best", last_res.Z)
+        candidate = torch.clamp(candidate, min=box_lower, max=box_upper)
+    finite = torch.isfinite(candidate).all(dim=0)
+    if criterion.dual_is_quadratic:
+        accept = finite
+    else:
+        old_f = self._block_objective(criterion, K_blk, K_grad_rest, alpha, y)
+        new_f = self._block_objective(criterion, K_blk, K_grad_rest, candidate, y)
+        accept = finite & (new_f < old_f) & torch.isfinite(new_f)
+    alpha = torch.where(accept.unsqueeze(0), candidate, alpha)
+self.last_call = {"n_sqp": n_sqp, "n_admm_sweeps": sweeps}
+...
+return alpha
+\end{lstlisting}
+
+逐行把关键点说透：
+\begin{itemize}
+  \item \texttt{alpha = alpha\_init}：注意这里只是变量重绑定，不修改 \texttt{alpha\_init} 原张量；循环里每次 \texttt{alpha = torch.\allowbreak{}where(.\allowbreak{}.\allowbreak{}.\allowbreak{})} 也产生新张量。所以外层传进来的 \fn{self.alpha[sl]} 在整个 \fn{minimize} 期间保持不变，直到外层 \texttt{\_update\_model} 主动 \texttt{copy\_} 写回。
+  \item 若调用 \fn{minimize} 时额外传了关键字参数 \texttt{admm\_max\_iter}，代码用 dataclasses 的 \texttt{fields(SuperADMMConfig)} 把当前 \fn{config} 的所有字段原值取出做成字典，覆盖 \texttt{"max\_iter"} 后新建一个 \fn{SuperADMMConfig}——不会改坏实例上共享的 \texttt{self.admm\_config}！而第 101--102 行对 \texttt{mu\_low is None} 的处理用 \texttt{dataclasses.\allowbreak{}replace(config, .\allowbreak{}.\allowbreak{}.\allowbreak{})}（第 1 行 \texttt{from dataclasses import fields, replace}）——\fn{replace} 返回一个新 dataclass 实例，同样不污染原配置。这里 \fn{kwargs} 参数名也是 \fn{minimize} 的第 9 个参数，可以接收调用者传入的额外关键字参数（但外层只传了 \texttt{max\_iter=...}）。
+  \item \texttt{n\_\allowbreak{}sqp = 1 if criterion.dual\_\allowbreak{}is\_\allowbreak{}quadratic else max\_\allowbreak{}iter}：二次损失（MSE、Huber、SVM）只走 1 轮；LogLoss 和 SVR 走 \texttt{max\_iter} 轮（生产默认 \texttt{max\_iter\_subprob=1}，所以 LogLoss 默认也只走 1 轮二次化，除非用户显式传 \fn{--sub 5} 之类——\texttt{reports/FINAL\_\allowbreak{}REPORT.md} 里的 SUSY LogLoss 实验确实传了 \fn{sub=5}）。
+  \item \texttt{K\_blk} 在循环外物化一次，所有 SQP 轮次共享同一个 \texttt{K\_blk}。对二次损失，其实 \fn{hessian} 和 \fn{Y} 也几乎不变（二次损失 \texttt{Y = y - K\_grad\_rest} 不变），但代码没有特判缓存 \fn{Y}，仍在每轮重算一遍（反正只是向量操作，耗时极小）。
+  \item 当 \texttt{box\_\allowbreak{}kind == "unconstrained"}（仅 MSE）：调 \texttt{solve\_\allowbreak{}unconstrained\_\allowbreak{}cholesky} 得精确 \fn{candidate}，并把 \texttt{last\_res = None}（这样循环后的统计块不会引用上次 box 求解留下的旧 \texttt{last\_res}）。若外层传入的是无约束但非二次的损失（当前代码没有这种类），依然能走这个分支。
+  \item 带盒路径调用 \texttt{superadmm\_box\_qp} 时，把 \texttt{graph\_\allowbreak{}cache=self.graph\_\allowbreak{}cache} 和 \texttt{main\_\allowbreak{}block\_\allowbreak{}size=self.main\_\allowbreak{}block\_\allowbreak{}size} 都传下去，确保 Graph 缓存能跨外层步复用。
+  \item 候选解统一先取 \texttt{Z\_best}（若没有该属性才退回 \texttt{last\_res.Z}，\fn{getattr} 防御），再 \texttt{torch.clamp(candidate, min=box\_\allowbreak{}lower, max=box\_\allowbreak{}upper)}。
+  \item 接受规则：
+    \begin{itemize}
+      \item 二次损失：只要求 \fn{finite}（按列判断是否整列全部有限，形状 $(m,)$ 布尔向量）就接受；因为二次损失的块 QP 是凸问题且内层解质量有保证，不需要再花两次矩阵乘验证目标下降。
+      \item 非二次损失：先算 \texttt{old\_f}（旧 $\alpha$ 的真实块目标）和 \texttt{new\_f}（候选点的真实块目标），接受条件为 \texttt{finite \& (new\_\allowbreak{}f < old\_\allowbreak{}f) \& torch.isfinite(new\_\allowbreak{}f)}（\textbf{严格小于}——相等都不接受，防止在平台期原地震荡）。满足才换成 \fn{candidate}，否则用 \texttt{torch.\allowbreak{}where(accept.\allowbreak{}unsqueeze(0), candidate, alpha)} 保留旧 $\alpha$。这里 \fn{accept} 形状 $(m,)$，\fn{unsqueeze(0)} 变 $(1, m)$ 广播到 $(b, m)$ 的候选和旧值矩阵上——实现按列（按每个独立任务目标）单独决定接受与否，没有同步到 CPU。
+    \end{itemize}
+  \item \texttt{self.last\_call} 记录 \texttt{n\_sqp} 和累计的 \texttt{n\_admm\_sweeps}；只有显式开启 \texttt{self.collect\_\allowbreak{}stats=True} 时（默认 \fn{False}！）才会执行后面那串 \fn{.max().item()}、\fn{.min().item()} 统计（否则一次 \fn{minimize} 在求解循环外可以做到零 CPU 统计同步，除了图内证书本身的检查）。
+  \item \texttt{box\_lower, box\_upper} 直接保留了 \fn{criterion.box(y)} 的 \textbf{$\pm\infty$} 原值（不像旧版用有限大数替代无穷），PyTorch 的 \texttt{torch.\allowbreak{}clamp(x, min=-inf, max=upper)} 和 \fn{lower=-inf} 都原生支持无穷边界——例如 \texttt{torch.\allowbreak{}minimum(bound, alpha*R)} 等操作不涉及 \fn{inf}，而 \fn{torch.clamp} 遇到 \fn{min=-inf} 只处理上界。需要小心的一点是在 \fn{GraphedDWADMM.body} 里的 \texttt{at\_\allowbreak{}bound = (Z <= lower) | (Z >= upper)}：若 \fn{lower = -inf} 且 \fn{Z} 有限，则 \fn{Z <= -inf} 为 \fn{False}，不会误判为触边，完全正确。
+\end{itemize}
+
+\section{底层配置、结果数据类与小工具函数（\texttt{superadmm\_qp.py}）}
+
+\subsection{基础数学小工具（第 10--46 行）}
+\begin{itemize}
+  \item \texttt{\_apply(K, value)}：如果 \fn{K} 可调用（\fn{callable(K)}）就 \fn{K(value)}，否则 \fn{K @ value}。这是为兼容旧的 callable 路径保留的底层小工具（顶层 \texttt{superadmm\_box\_qp} 已经禁止 callable \fn{K}，但 \texttt{qp\_objective} 等通用辅助函数仍用它）。
+  \item \texttt{projected\_\allowbreak{}gradient(X, G, lower, upper)}：计算 \texttt{X - torch.\allowbreak{}clamp(X - G, min=lower, max=upper)}——即投影梯度映射 $x - P_{[l,u]}(x - g)$，这是 KKT 条件的一阶残差度量（在最优点投影梯度为 0）。
+  \item \texttt{\_\allowbreak{}qp\_\allowbreak{}objective\_\allowbreak{}from\_\allowbreak{}kx(X, Y, KX)}：返回 \texttt{0.\allowbreak{}5 * (X * KX).\allowbreak{}sum(dim=0) - (Y * X).\allowbreak{}sum(dim=0)}——给定已经算好的矩阵乘结果 \fn{KX}，直接算 $\frac12 \operatorname{tr}(X^\top KX) - \operatorname{tr}(Y^\top X)$，避免重复计算 $KX$。上面的 \texttt{qp\_\allowbreak{}objective(X, Y, K)} 是先算 \texttt{\_apply(K, X)} 再调它。
+\end{itemize}
+
+\subsection{自适应 PCG 家族（第 29--144 行，供 \fn{kkt} 模式使用）}
+这部分与固定步 \texttt{\_fixed\_pcg} 不同，它们用于 \texttt{stop\_mode="kkt"}（SVR 或显式 FP64 KKT 验证），允许根据残差阈值提前停。
+
+\texttt{eisenstat\_\allowbreak{}walker\_\allowbreak{}eta(r0\_\allowbreak{}norm, eta\_\allowbreak{}max=0.25)}（第 29--32 行）：计算 \texttt{min(eta\_\allowbreak{}max, sqrt(max(r0\_\allowbreak{}norm, 0)))}——Eisenstat--Walker 非精确牛顿 forcing 参数：初始线性残差大时允许内层线性方程解得粗一点（比如残差只降到初值的 $\sqrt{\|r_0\|}$ 比例），随着接近解、\texttt{r0\_norm} 变小时自动收紧相对精度，避免在远离解时白白浪费 PCG 迭代。
+
+\texttt{\_\allowbreak{}pcg\_\allowbreak{}crit(r0\_\allowbreak{}norm, eta\_\allowbreak{}max, atol)}（第 42--45 行）：\texttt{crit = max(atol, eta * r0\_\allowbreak{}norm)}。其中 \texttt{\_pcg\_atol}（第 35--39 行）负责把 \fn{atol}（可以是 Python 浮点数或张量）统一转换成长度为 \fn{m} 的一维张量。
+
+\texttt{pcg\_\allowbreak{}single(matvec, b, diag, x0=None, tol=0.0, atol=0.0, max\_\allowbreak{}iter=200, active=None, check\_\allowbreak{}every=1)}（第 48--94 行）解\textbf{单右端}系统（尽管 \fn{b} 仍按 $(n, 1)$ 二维传入）：
+\begin{itemize}
+  \item 若传入 \fn{active} 且 \texttt{not bool(active.\allowbreak{}reshape(-1)[0])}（第 0 列不需要更新），直接返回零向量（或 \fn{x0.clone()}）和 0 次迭代计数；
+  \item 初始化：\fn{p} 从 \fn{x0}（warm start）或全零开始；\fn{r = b - matvec(p)}（若 \fn{x0 is not None}）否则 \fn{r = b.clone()}；\fn{rr = (r*r).sum()}（残差平方和标量），\texttt{r0norm = sqrt(rr).\allowbreak{}detach()}；阈值 \fn{crit}；预条件残差 \fn{z = r / diag}（注意这里 \fn{diag} 是对角值向量，所以用除法 \fn{r / diag}，与 \texttt{\_fixed\_pcg} 里先算倒数再乘不同但数学等价）；搜索方向 \fn{d = z.clone()}，\fn{rz = (r * z).sum()}。
+  \item 循环 \texttt{max\_iter} 次，每个迭代开头检查 \texttt{if check\_\allowbreak{}every > 0 and it \% check\_\allowbreak{}every == 0 and not bool(torch.sqrt(rr) > crit): break}；算 \fn{Bd = matvec(d)}，\texttt{alpha = rz / (d * Bd).sum().clamp\_\allowbreak{}min(tiny)}（用 \texttt{clamp\_min(tiny)} 把分母限制在最小正浮点数以上防除零，注意这里没有像 \texttt{\_fixed\_pcg} 那样判断 \fn{abs()}，在 SPD 矩阵中 \fn{dBd} 恒正所以只需防接近 0 的下界）；原位更新 \texttt{p.addcmul\_(d, alpha)} 和 \texttt{r.addcmul\_\allowbreak{}(Bd, -alpha)}（这里 \fn{alpha} 是 0 维标量张量，不需要 \fn{unsqueeze}）；更新 \texttt{z, rz\_\allowbreak{}new, beta = rz\_\allowbreak{}new / rz.clamp\_\allowbreak{}min(tiny), d}，更新 \fn{rr} 和 \texttt{n\_iter}；循环末尾再按 \texttt{check\_every} 检查一次是否可停。
+  \item 返回 \fn{p} 和形状 \fn{(1,)} 的 \fn{torch.long} 张量 \texttt{n\_iter}。
+\end{itemize}
+
+\texttt{pcg\_batch}（第 97--138 行）是 \textbf{多右端版本}（\fn{b} 形状 $(n, m)$，每列独立跑 CG，共享同一次 \fn{matvec(d)} 矩阵乘！）：
+\begin{itemize}
+  \item \fn{rr, rz} 都是沿第 0 维求和的 $(m,)$ 向量，\fn{crit} 也是 $(m,)$；
+  \item 引入两个布尔掩码 \fn{active}（默认全 \fn{True}）和 \fn{done}（初始 \texttt{\textasciitilde active}），每轮计算 \texttt{run = (\textasciitilde done) \& (torch.\allowbreak{}sqrt(rr) > crit)}（还需要继续跑的列）；
+  \item 若 \texttt{check\_\allowbreak{}every > 0 and it \% check\_\allowbreak{}every == 0 and not bool(run.any())} 则全部完成退出（\textbf{这是同步点}，所以 \fn{kkt} 模式不能进 CUDA Graph）；
+  \item \texttt{alpha = torch.where(run, rz / dBd.clamp\_\allowbreak{}min(tiny), zeros)}——已经收敛的列步长强制给 0，不再更新！这样已收敛列的 \fn{p}、\fn{r} 保持不变（\fn{d} 更新也用 \fn{where(run, ...)}），并且每轮用 \texttt{iters += run.long()} 只给还在跑的列累加迭代次数，最后 \texttt{done |= torch.\allowbreak{}sqrt(rr) <= crit} 更新完成标记。
+  \item 函数 \fn{pcg(...)}（第 141--144 行）按 \fn{b.shape[1] == 1} 自动选择 \texttt{pcg\_single} 或 \texttt{pcg\_batch}。单测 \texttt{test\_\allowbreak{}pcg\_\allowbreak{}loop\_\allowbreak{}end\_\allowbreak{}respects\_\allowbreak{}check\_\allowbreak{}every} 用 $A=I, b=1, \text{atol}=0.5, \text{check\_every}=2$ 验证了开头与结尾两处检查共同作用时迭代次数恰为 2。
+\end{itemize}
+
+\subsection{\fn{SuperADMMConfig} 与 \fn{SuperADMMResult}（第 147--195 行）}
+\fn{SuperADMMConfig} 是 \fn{@dataclass}，所有字段与默认值如下表（同时列出 CLI 参数名方便对照）：
+
+\begin{table}[htbp]
+\centering
+\caption{\fn{SuperADMMConfig} 完整字段默认值与含义}
+\label{tab:superadmm-config}
+\small
+\begin{tabularx}{\linewidth}{L{3.8cm}L{2.2cm}Y}
+\toprule
+字段名 & 默认值（CLI） & 在代码中的作用 \\
+\midrule
+\fn{alpha} & 8.0（\fn{--alpha}） & 动态权重惩罚增长因子 $\alpha_{\text{grow}}$（触边乘它、非触边除它） \\
+\fn{sigma} & 1e-6（\fn{--sigma}） & 近端正则常数 $\sigma$，加进 \fn{shift} 保证线性系统 SPD 且稳定 \\
+\fn{rho0} & 1.0（\fn{--rho0}） & 惩罚系数矩阵 \fn{R} 的初始值（全填 \fn{rho0}） \\
+\fn{rbound} & 1e4（\fn{--rbound}） & \fn{R} 数值上界（旧版默认是 1e8），非触边 \fn{R} 下限为 \fn{1/rbound} \\
+\fn{guard} & \fn{"stagnation"}（\fn{--guard}） & 残差停滞保护开关（\textbf{只在 \texttt{stop\_mode="kkt"} 分支里生效}，可选 \fn{"none"}） \\
+\texttt{stagnation\_patience} & 4（无 CLI） & 对偶残差连续多少轮未改善视为停滞 \\
+\texttt{stagnation\_factor} & 0.9（无 CLI） & 判定“有改善”需要的缩小比例（新残差 $< 0.9 \times$ 历史最佳残差） \\
+\fn{tau} & 0.5（无 CLI） & \fn{kkt} 模式下停滞收缩 \fn{bound} 的乘子 \\
+\texttt{eps\_abs}, \texttt{eps\_rel} & 1e-8, 0.0 & \fn{kkt} 模式下的绝对/相对残差容差（\texttt{eps\_cert} 模式不用它们停机） \\
+\texttt{max\_iter} & 60（\texttt{--admm\_iter} / \texttt{--admm\_max\_iter}） & 最大 ADMM 轮数 \\
+\texttt{stop\_mode} & \texttt{"eps\_cert"}（\fn{--stop-mode}） & 停机模式：\texttt{"eps\_cert"} 或 \fn{"kkt"} \\
+\texttt{eps\_target} & 0.25（\fn{--eps-target}） & \texttt{eps\_cert} 停机阈值（所有列 \texttt{eps\_\allowbreak{}cert <= eps\_\allowbreak{}target}） \\
+\texttt{cg\_tol} & 0.25（\texttt{--cg\_tol}） & \fn{kkt} 模式 PCG 的 forcing 比例上限 \texttt{eta\_max} \\
+\texttt{cg\_atol} & 0.0（无 CLI） & \fn{kkt} 模式 PCG 绝对阈值；为 0 时取 \texttt{0.1 * eps\_abs} \\
+\texttt{cg\_max\_iter} & 10（\texttt{--cg\_max\_iter}） & \fn{kkt} 模式 PCG 最大迭代步数；也是 \texttt{cg\_steps} 为 \fn{None} 时的回退步数 \\
+\texttt{cg\_steps} & 10（\fn{--cg-steps}） & 固定步 PCG（\texttt{\_fixed\_pcg}）执行的精确迭代次数（默认 10） \\
+\texttt{cg\_check\_every} & 1（无 CLI） & \fn{kkt} 模式每多少步检查一次残差停机（1 即每步查） \\
+\fn{window} & 4（\fn{--window}） & 每多少轮 ADMM 做一次证书/历史检查；也是 CUDA Graph 的捕获窗口轮数 \\
+\texttt{warm\_start} & True（无 CLI） & \fn{kkt} 模式 PCG 是否从上轮 \fn{X} 起步（\texttt{eps\_cert} 的 \texttt{\_fixed\_pcg} 固定从 \fn{X} 起步，不看这个开关） \\
+\texttt{bound\_eps} & 0.0（无 CLI） & \texttt{\_initial\_point} 把有限盒向内缩的比例（默认 0 不内缩） \\
+\texttt{use\_graph} & True（\fn{--use-graph}） & 是否允许走 \fn{GraphedDWADMM} \\
+\texttt{compile\_pcg} & True（\fn{--compile-pcg}） & \fn{GraphedDWADMM} 是否用 \fn{torch.compile} 编译 \texttt{\_fixed\_pcg} \\
+\texttt{keep\_history} & False（无 CLI） & 是否在检查点 clone 历史指标列表 \\
+\texttt{collect\_stats} & False（\fn{--collect-stats}） & 是否计算 \texttt{r\_dual}、\fn{status} 字符串等额外统计（开启会增加同步和矩阵乘） \\
+\fn{verbose} & False（\texttt{--admm\_verbose}） & 是否在检查点打印 \fn{f, eps, R} 到 stdout \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\fn{SuperADMMResult}（第 177--194 行）也是 \fn{@dataclass}，包含：返回字段 \fn{X}（未投影变量）、\fn{Z}（最后投影变量）、\fn{Ydual}、\fn{R}、\fn{bound}、\fn{F}（等于 \texttt{best\_f}）、\texttt{r\_prim}、\texttt{r\_dual}（可能为 \fn{None}）、\fn{converged}、\texttt{n\_iter}、\texttt{n\_pcg\_iters\_total}、\fn{status}（字符串列表）、\fn{history}（字典），以及三个新增可选字段 \texttt{Z\_best}（历史最优可行点）、\texttt{best\_f}（历史最优目标值）、\texttt{eps\_cert}（最后算出的证书值）。
+
+\subsection{维度广播工具 \texttt{\_bound}、\texttt{\_diag}、\texttt{\_initial\_point}（第 197--234 行）}
+\begin{itemize}
+  \item \texttt{\_\allowbreak{}bound(value, n, m, dtype, device)}：把标量、一维向量或二维矩阵统一变成 \textbf{形状 $(n, m)$ 的广播兼容张量}（注意当标量 \fn{dim()==0} 时返回的是 \fn{value.expand(n, m)}——\fn{expand} 是视图不复制内存，元素共享存储但只读使用安全；若 \texttt{value.shape == (n, m)} 原样返回；否则 \texttt{value.\allowbreak{}reshape(n, 1).\allowbreak{}expand(n, m)} 把长度 \fn{n} 的一维向量扩展成列向量再按行广播）。注意如果传入形状不匹配（比如 \fn{lower} 是 $(n, 1)$ 而函数期望 \texttt{value.shape == (n, m)} 不匹配就落入 \fn{reshape(n, 1)}——正好支持 $(n, 1)$ 输入广播到 $(n, m)$！因此 $(n, 1)$ 和标量都完美支持）。
+  \item \texttt{\_\allowbreak{}diag(value, n, m, dtype, device)}：若 \fn{value is None} 返回全零 $(n, m)$；否则调 \texttt{\_\allowbreak{}bound(...).contiguous()}。为什么这里要 \fn{.contiguous()} 而 \texttt{\_bound} 里用 \fn{expand}？因为 \fn{hessian} 后面会被传给 \fn{torch.compile} 的 \texttt{\_fixed\_pcg} 或用于 Cholesky 对角赋值（\fn{hessian.T} 参与索引加和），连续张量可以避免编译器追踪非连续步长视图时的复杂度和图捕获警告。
+  \item \texttt{\_\allowbreak{}initial\_\allowbreak{}point(X0, lower, upper, bound\_\allowbreak{}eps)}：当 \fn{X0} 给定时（Joker 总是传当前 $\alpha$ 块），克隆并转为 \fn{lower} 的 dtype/device（检查形状必须是 $(n, m)$ 否则抛 \fn{ValueError}）；当 \fn{X0 is None}（比如外部直接调求解器不给初值）时，在双侧有限处取中点、仅下界有限处取 \fn{lower+1}、仅上界有限处取 \fn{upper-1}、都无界处取 0。若 \texttt{bound\_eps > 0} 且上下界同时有限，把区间向内缩 \texttt{bound\_\allowbreak{}eps*(upper-lower)}。最后返回 \texttt{torch.\allowbreak{}clamp(X, min=lower, max=upper)}。注意在 \texttt{GraphedDWADMM.solve} 第 518 行调用 \texttt{\_initial\_point} 时第 4 个参数 \texttt{bound\_eps} 写死了 \fn{0.0}（不使用 config 的 \texttt{bound\_eps}），而 eager 和 Cholesky 路径用 \texttt{config.bound\_eps}。
+\end{itemize}
+
+\section{固定步 Jacobi-PCG 与证书函数逐行核对（第 237--288 行）}
+\subsection{\fn{_fixed_pcg}：固定步 Jacobi-PCG 主体（第 237--260 行）}
+
+\begin{lstlisting}[caption={\src{superadmm_qp.py:237-260} 的固定步 Jacobi-PCG（核心逻辑）}, label={lst:fixed-pcg}, style=tritoncode]
+def _fixed_pcg(K, hessian, shift, rhs, X, Qdiag, cg_steps):
+tiny = torch.finfo(X.dtype).tiny
+p = X.clone()                                      # warm start：从上轮 X 出发
+r = rhs - (K @ p + (hessian + shift) * p)          # 初始残差 r = rhs - M p
+inv_diag = (Qdiag + shift).clamp_min(tiny).reciprocal()  # Jacobi 预条件逆对角
+z = r * inv_diag
+d = z.clone()
+rz = (r * z).sum(dim=0)
+for _ in range(cg_steps):                          # 固定步数循环，无 break、无 .item()
+    Bd = K @ d + (hessian + shift) * d             # Bd = M d（隐式对角阵，不显式拼矩阵）
+    dBd = (d * Bd).sum(dim=0)
+    valid = dBd.abs() > tiny
+    denominator = torch.where(valid, dBd, torch.ones_like(dBd))
+    step = torch.where(valid, rz / denominator, torch.zeros_like(rz))
+    p.addcmul_(d, step.unsqueeze(0))               # p += step * d（原位更新）
+    r.addcmul_(Bd, -step.unsqueeze(0))             # r -= step * Bd
+    z = r * inv_diag
+    rz_new = (r * z).sum(dim=0)
+    valid_rz = rz.abs() > tiny
+    denominator = torch.where(valid_rz, rz, torch.ones_like(rz))
+    beta = torch.where(valid_rz, rz_new / denominator, torch.zeros_like(rz))
+    d = torch.addcmul(z, beta.unsqueeze(0), d)     # 新搜索方向 d = z + beta * d
+    rz = rz_new
+return p
+\end{lstlisting}
+
+清单 \ref{lst:fixed-pcg} 中有两处数值与内存语义需要单独核对：
+\begin{enumerate}
+  \item \texttt{tiny = torch.\allowbreak{}finfo(X.\allowbreak{}dtype).\allowbreak{}tiny}：\fn{torch.finfo} 是 PyTorch 查询浮点 dtype 机器参数的工具，\fn{.tiny} 是该 dtype 能表示的最小\textbf{正规化正浮点数}（FP32 约为 $1.1755 \times 10^{-38}$，不是机器 epsilon $\epsilon_{\text{mach}} \approx 1.19 \times 10^{-7}$！机器 epsilon 是 $1.0$ 附近的舍入间隔，而 \fn{tiny} 用来防除数恰好等于 0 或下溢成 0）。因此 \texttt{valid = dBd.\allowbreak{}abs() > tiny} 只过滤掉分母小到近乎下溢的情况，对正常的稀疏解附近 \fn{rz -> 0} 的情形也做了保护（\texttt{valid\_\allowbreak{}rz = rz.abs() > tiny} 时 \fn{beta} 才计算，否则给 0——如果 \fn{rz} 已经非常接近 0，说明残差已经极小，不再用上一个残差做除法放大数值噪声）。
+  \item 输入参数名 \fn{X} 是上一轮的 \fn{X}，函数内 \fn{p = X.clone()} 不动 \fn{X}；函数只返回 \fn{p}。外层无论是 \texttt{\_solve\_eager}（\texttt{X = \_fixed\_pcg(...)} 重绑局部变量）还是 Graph 版 \texttt{self.X.copy\_\allowbreak{}(pcg\_\allowbreak{}fn(...))}（原位拷入静态缓冲），都把返回的新点写回了 \fn{X} 角色变量。两种写法数学结果一致，单测 \texttt{test\_\allowbreak{}graph\_\allowbreak{}matches\_\allowbreak{}eager} 和 \texttt{test\_\allowbreak{}compiled\_\allowbreak{}pcg\_\allowbreak{}graph\_\allowbreak{}matches\_\allowbreak{}eager} 分别验证了 Graph 与 eager 的 \texttt{n\_iter} 完全相等、\texttt{Z\_best} 和 \texttt{best\_f} 在 $2\times 10^{-5}$ / $3\times 10^{-5}$ 容差内一致。
+\end{enumerate}
+
+\subsection{\texttt{compute\_eps\_cert} 与 \texttt{\_update\_best}（第 263--288 行）}
+\begin{lstlisting}
+def compute_eps_cert(Q, Y, Z, Ydual, lower, upper, f0, mu_low, extra_diag=None):
+    QZ = Q @ Z if extra_diag is None else Q @ Z + extra_diag * Z
+    fZ = _qp_objective_from_kx(Z, Y, QZ)
+    decrease = f0 - fZ
+    nu = torch.where(
+        ((Z >= upper) & (Ydual > 0)) | ((Z <= lower) & (Ydual < 0)),
+        Ydual,
+        torch.zeros_like(Ydual),
+    )
+    residual = QZ - Y + nu
+    residual2 = (residual * residual).sum(dim=0)
+    safe_decrease = torch.where(decrease > 0, decrease, torch.ones_like(decrease))
+    ratio = 2.0 * residual2 / (float(mu_low) * safe_decrease)
+    eps = torch.where(
+        decrease > 0,
+        torch.clamp(ratio, max=1.0),
+        torch.where(residual2 == 0, torch.zeros_like(decrease), torch.ones_like(decrease)),
+    )
+    return eps, fZ
+\end{lstlisting}
+
+所有变量的形状与分支含义：
+\begin{itemize}
+  \item 参数 \fn{Q} 传入的是 \fn{K}（核矩阵本身），对角曲率 \texttt{extra\_diag}（即 \fn{hessian}）分开传——所以第一行当 \texttt{extra\_diag} 不为空时算 \texttt{QZ = Q @ Z + extra\_\allowbreak{}diag * Z}（即 $(\Kmat + \diag(h))Z$，与线性系统矩阵一致），如果调用者已经把对角加进 \fn{Q} 且 \texttt{extra\_diag=None} 就只算 \fn{Q @ Z}。
+  \item \fn{fZ} 调用 \texttt{\_\allowbreak{}qp\_\allowbreak{}objective\_\allowbreak{}from\_\allowbreak{}kx} 得到形状 $(m,)$ 的各列目标值；\fn{decrease = f0 - fZ} 是起点到当前点的函数值下降量 $D$。
+  \item \fn{nu} 的掩码由两个条件用位运算符连接：\texttt{(Z >= upper) \& (Ydual > 0)}（上界处乘子为正）与 \texttt{(Z <= lower) \& (Ydual < 0)}（下界处乘子为负）之间用位或 \fn{|} 连接（源码第 268 行）。PyTorch 张量的逻辑组合使用 \fn{\&}、\fn{|} 并加括号；若误写 Python 关键字 \fn{and}/\fn{or} 会对张量求布尔真值，既可能因多元素张量抛错，也会破坏 GPU 上的纯掩码构造。
+  \item \texttt{safe\_decrease} 先用 \texttt{torch.\allowbreak{}where(decrease > 0, decrease, ones)} 把非正分母替换为 $1$，再执行除法。原因是 \textbf{PyTorch eager 会先完整计算 \fn{ratio} 张量，再由外层 \fn{torch.where} 按掩码取值}；若不预替换，\fn{decrease == 0} 时中间除法会产生 \fn{NaN} 或 \fn{inf}。虽然最终 \fn{where} 在前向值上会滤掉这些位置，预替换能保证中间张量 \fn{ratio} 本身全程有限，不依赖事后掩码屏蔽无效算术。
+  \item 最终返回二元组 \fn{(eps, fZ)}，\fn{eps} 形状 $(m,)$，落在 $[0, 1]$ 内（\fn{decrease > 0} 分支被 \fn{clamp(max=1.0)} 截到 1）。
+\end{itemize}
+
+\texttt{\_\allowbreak{}update\_\allowbreak{}best(best\_\allowbreak{}f, best\_\allowbreak{}Z, fZ, Z)}（第 284--288 行）：\texttt{better = (fZ < best\_\allowbreak{}f) \& torch.isfinite(fZ) \& torch.isfinite(Z).all(dim=0)}——只有新目标值严格更小、目标值有限、且 \fn{Z} 整列所有元素都有限才记为更优；用 \texttt{torch.where(better, fZ, best\_\allowbreak{}f)} 和 \texttt{torch.where(better.unsqueeze(0), Z, best\_\allowbreak{}Z)} 按列更新两个缓冲。
+
+\section{自适应 eager 求解器 \texttt{\_solve\_eager}（第 307--427 行）}
+这是所有不走 Graph 的路径（FP64、\texttt{stop\_mode="kkt"}、SVR、\texttt{use\_graph=False}、非整窗）的共同执行函数。它的循环里通过 \texttt{if config.stop\_\allowbreak{}mode == "kkt": ... else: ...} 把两种模式放在同一个函数里维护：
+
+\begin{enumerate}
+  \item \textbf{初始化（第 308--331 行）}：把 \fn{lower, upper} 扩展成 $(n, m)$，\texttt{hessian = \_\allowbreak{}diag(extra\_\allowbreak{}diag, ...)}；\texttt{X = \_\allowbreak{}initial\_\allowbreak{}point(...)}，\fn{Z = X.clone()}，\fn{Ydual} 全零，\fn{R} 全填 \fn{rho0}；\fn{bound} 是 $(m,)$ 向量全填 \fn{rbound}；\texttt{Qdiag = torch.\allowbreak{}diagonal(K).\allowbreak{}unsqueeze(1) + hessian}；在初始点 \fn{X} 处算一次 \fn{f0} 并令 \texttt{best\_\allowbreak{}f, best\_\allowbreak{}Z = f0.clone(), X.clone()}；初始化收敛、失败标记和残差历史缓冲；\texttt{cg\_\allowbreak{}steps = config.cg\_\allowbreak{}steps or config.cg\_\allowbreak{}max\_\allowbreak{}iter}（若用户设 \texttt{cg\_steps=None} 则用 \texttt{cg\_max\_iter} 代替）。
+  \item \textbf{主循环第 \fn{it} 轮（\texttt{range(1, max\_iter+1)}，注意从 1 开始计数，所以返回的 \fn{it} 就是实际执行轮数！）}：
+    \begin{itemize}
+      \item 公共前两步算 \fn{shift = sigma + R} 和 \texttt{rhs = sigma*X + R*Z - Ydual + Y}（即线性系统 $(K + \diag(h + \sigma + R))X_{\text{new}} = \text{rhs}$ 的右端项）。
+      \item 若 \texttt{stop\_mode == "kkt"}：构造闭包 \texttt{matvec = lambda value: K @ value + (hessian + shift) * value}，调用自适应 \fn{pcg(...)}（传入 \texttt{x0=X if config.warm\_\allowbreak{}start else None}、\texttt{tol=config.cg\_tol}、\texttt{atol=config.cg\_\allowbreak{}atol or 0.1*config.eps\_\allowbreak{}abs}、\texttt{max\_\allowbreak{}iter=config.cg\_\allowbreak{}max\_\allowbreak{}iter}、\texttt{check\_\allowbreak{}every=config.cg\_\allowbreak{}check\_\allowbreak{}every}）；若 \texttt{collect\_stats} 才把 \texttt{cg\_\allowbreak{}iters.sum().item()} 累加进 \texttt{n\_pcg}。
+      \item 否则（\texttt{eps\_cert}）：直接 \texttt{X = \_\allowbreak{}fixed\_\allowbreak{}pcg(K, hessian, shift, rhs, X, Qdiag, cg\_\allowbreak{}steps)}，并做纯 Python 整数累加 \texttt{n\_\allowbreak{}pcg += cg\_\allowbreak{}steps * m}（不碰 GPU！）。
+      \item 投影与对偶上升：\texttt{Z = torch.\allowbreak{}clamp(X + Ydual / R, min=lower, max=upper)}、\texttt{Ydual = Ydual + R * (X - Z)}（\fn{Ydual} 是新分配的变量名重绑，Graph 版用原位 \texttt{add\_}）。
+      \item \textbf{仅 \texttt{stop\_mode == "kkt"} 才执行的残差与停滞保护段}（第 354--371 行）：算 \texttt{KX = K @ X + hessian * X}、\texttt{r\_\allowbreak{}prim = (X-Z).abs().amax(dim=0)}、\texttt{r\_\allowbreak{}dual = (KX - Y + Ydual).abs().amax(dim=0)}，按相对缩放算 \fn{converged}；随后更新停滞计数 \fn{stalls}（\texttt{r\_\allowbreak{}dual < stagnation\_\allowbreak{}factor * best\_\allowbreak{}rd} 则清零否则加 1），若 \texttt{guard == "stagnation"} 且 \fn{stalls >= patience} 则重置 \fn{stalls} 并把 \fn{bound} 乘 \fn{tau} 缩小。
+        在 \src{joker-v2} 的 eager 实现中，停滞保护只缩小 \fn{bound} 上限本身，\textbf{不}设置按列永久停更的 \fn{inaccurate} 掩码；而且在 \texttt{eps\_cert} 分支里完全不进入这段 \fn{KX} 计算和 guard 段——\fn{bound} 保持 \fn{rbound} 常数不变。
+      \item 动态权重 \fn{R} 更新（所有模式都执行，第 372--377 行）：\texttt{at\_\allowbreak{}bound = (Z <= lower) | (Z >= upper)}，\texttt{R = torch.where(at\_\allowbreak{}bound, minimum(bound.unsqueeze(0), alpha*R), maximum((1/bound).unsqueeze(0), R/alpha))}。在 \texttt{eps\_cert} 模式下 \fn{bound} 恒等于 \fn{rbound}，效果与 \fn{clamp} 上下限完全一致。
+      \item \textbf{检查点判断}：\texttt{check = (it \% config.window == 0) or (it == config.max\_\allowbreak{}iter)}——只在每 \fn{window} 轮或最后一轮做证书/最佳点更新，其余轮直接跳过（省掉 \fn{K @ Z} GEMM！）：
+        \begin{itemize}
+          \item 若 \texttt{mu\_low is not None}，调 \texttt{compute\_\allowbreak{}eps\_\allowbreak{}cert(...)} 得 \texttt{eps\_cert, fZ}；否则（例如 \texttt{mu\_low=None} 但 \fn{kkt} 模式跑）只算 \texttt{fZ = \_\allowbreak{}qp\_\allowbreak{}objective\_\allowbreak{}from\_\allowbreak{}kx(Z, Y, K@Z + hessian*Z)}。
+          \item 调 \texttt{\_update\_best} 更新 \texttt{best\_f, best\_Z}。
+          \item 若 \texttt{stop\_\allowbreak{}mode == "eps\_\allowbreak{}cert"}，令 \texttt{converged = eps\_\allowbreak{}cert <= config.eps\_\allowbreak{}target}（\textbf{用证书结果覆盖掉旧的 \fn{converged}}）；\texttt{failed = \textasciitilde torch.\allowbreak{}isfinite(Z).\allowbreak{}all(dim=0)}。
+          \item 若 \texttt{keep\_history} 把 6 个指标 \fn{detach().clone()} 存入列表；若 \fn{verbose} 打印一行格式化日志（有 \fn{.item()} 同步，默认关闭）。
+          \item 停机判断 \texttt{if bool(converged.\allowbreak{}all()): break}——\textbf{在 \fn{kkt} 模式下 \fn{converged} 是原/对偶残差判据，在 \texttt{eps\_cert} 模式下是证书判据}；循环内只在检查点（每 \fn{window} 轮）做这一次 CPU 同步，非检查轮完全不检查停机（所以 eager 模式也保证至少每次跑满一个 window 才停！）。
+        \end{itemize}
+    \end{itemize}
+  \item \textbf{循环结束后（第 407--427 行）}：重算最终 \texttt{r\_prim}（一次 \fn{(X-Z).abs().amax}）；若 \texttt{collect\_stats} 且 \texttt{r\_dual is None}（例如 \texttt{eps\_cert} 模式跳过了上面的 \fn{KX}）才补算 \texttt{r\_dual}；打包 \fn{SuperADMMResult}，其中 \texttt{Z\_\allowbreak{}best=torch.clamp(best\_\allowbreak{}Z, min=lower, max=upper)}，\fn{status} 仅在 \texttt{collect\_stats} 时由 \texttt{\_status} 生成字符串列表（\texttt{\_status} 内循环 \fn{converged.numel()} 次逐个 \fn{bool(converged[j])} 同步，所以默认关闭）。
+\end{enumerate}
+
+\section{图化求解器 \fn{GraphedDWADMM}（第 430--583 行）逐段精读}
+
+\subsection{构造器与图捕获（第 431--499 行）}
+形参默认值中注意 \texttt{compile\_pcg=False}（第 443 行）——这是 \textbf{类构造器自身的默认值}，与 \texttt{SuperADMMConfig.compile\_\allowbreak{}pcg = True} 不同！在顶层 \texttt{superadmm\_box\_qp} 第 707 行调用时显式传了 \texttt{compile\_\allowbreak{}pcg=config.compile\_\allowbreak{}pcg}（默认 True），所以生产默认是开编译的；单测 \texttt{test\_\allowbreak{}graph\_\allowbreak{}1000\_\allowbreak{}replays\_\allowbreak{}memory\_\allowbreak{}stable} 显式传了 \texttt{compile\_pcg=True}，而 \texttt{test\_prefetch.py} 中部分测试传了 \texttt{compile\_pcg=False} 加快单测速度（省去几秒编译时间）。
+
+预分配静态缓冲后，\fn{body()} 是一个闭包函数，读取闭包变量 \texttt{window, sigma, cg\_\allowbreak{}steps, alpha\_\allowbreak{}grow, rbound}（都是构造时的 Python 常数）以及 \fn{self} 上的静态缓冲：
+\begin{lstlisting}
+def body():
+    for _ in range(window):
+        shift = sigma + self.R
+        rhs = sigma * self.X + self.R * self.Z - self.Ydual + self.Y
+        self.X.copy_(
+            pcg_fn(self.K, self.hessian, shift, rhs, self.X, self.Qdiag, cg_steps)
+        )
+        self.Z.copy_(
+            torch.clamp(self.X + self.Ydual / self.R, min=self.lower, max=self.upper)
+        )
+        self.Ydual.add_(self.R * (self.X - self.Z))
+        at_bound = (self.Z <= self.lower) | (self.Z >= self.upper)
+        self.R.copy_(torch.where(
+            at_bound,
+            torch.clamp(self.R * alpha_grow, max=rbound),
+            torch.clamp(self.R / alpha_grow, min=1.0 / rbound),
+        ))
+\end{lstlisting}
+对比 eager 版 \fn{_solve_eager} 的更新语句，这里全部改成了\textbf{原位写入（\texttt{.copy\_} 和 \texttt{.add\_}）}：
+\begin{itemize}
+  \item \texttt{self.X.copy\_\allowbreak{}(pcg\_\allowbreak{}fn(...))}：PCG 返回新张量 \fn{p} 后立刻拷进固定地址的 \fn{self.X}，而不是把 \fn{self.X} 重绑到新地址——CUDA Graph 捕获期间虽然允许中间张量由图内存池分配，但循环迭代的状态变量若每次重新分配新张量，下一次 \fn{solve} 注入初值 \texttt{self.X.copy\_\allowbreak{}(initial)} 时图内下一步读的地址必须与录制一致。使用 \texttt{self.X.copy\_(...)} 确保 \fn{self.X} 的地址从头到尾没变（录制第 1 个 sweep 和录制第 2、3、4 个 sweep 用的都是同一块 \fn{self.X} 地址，图内形成正确的数据依赖边！）。如果写 \texttt{self.X = pcg\_fn(...)}，第 1 个 sweep 后 \fn{self.X} 指向新分配的地址 A1，第 2 个 sweep 读 A1 写 A2，\dots，第 4 个 sweep 后 \fn{self.X} 指向 A4——而图录制结束后 Python 里 \fn{self.X} 指向的是第 4 个 sweep 的地址 A4，下次 \fn{solve} 执行 \texttt{self.X.copy\_\allowbreak{}(initial)} 写进的是 A4，可图内第 1 个 sweep 读的却是录制初值地址 A0——\textbf{状态就完全错乱了}！这个解释把“为什么图内所有迭代状态必须用 \texttt{copy\_/add\_} 原位更新”讲到了最底层：不只是为了外部传参，更是为了让跨 sweep 的迭代变量在图里自洽地复用同一个内存地址！
+  \item \texttt{self.Ydual.add\_\allowbreak{}(self.R * (self.X - self.Z))}：注意对偶上升写在 \fn{X} 和 \fn{Z} 更新之后，读的都是本轮刚更新的 \fn{self.X} 和 \fn{self.Z}（与 eager 版第 352--353 行顺序完全一致）。\fn{self.R} 的更新在最后，读的是刚更新完的 \fn{self.Z}（触边判断），所以动态权重更新的是\textbf{下一轮}线性系统要用的惩罚系数（与 eager 第 372--377 行顺序也一致：先算 \fn{X}, \fn{Z}, \fn{Ydual}，再更新 \fn{R}）。
+  \item \fn{body()} 里没有任何停机检查、没有 \texttt{keep\_history}、没有 \fn{guard} 收缩 \fn{bound}——图内就是一个干净纯粹的“跑 \fn{window} 轮迭代”纯函数。
+\end{itemize}
+
+预热与捕获代码（第 490--498 行）前面已经逐行展示并解释过侧流 warmup 3 次的意义，这里补充 \texttt{torch.\allowbreak{}cuda.\allowbreak{}graph(self.\allowbreak{}graph)} 默认会自动处理捕获流的建立和私有内存池创建（PyTorch 的上下文管理器内部会切到一条捕获流并在退出时恢复，因此捕获结束后的 \fn{self.K} 等仍是构造时分配的普通显存指针，而图内临时 \fn{rhs} 等分配在图私有池里）。
+
+\subsection{\fn{GraphedDWADMM.solve}（第 500--582 行）}
+\begin{itemize}
+  \item 入口第 514--515 行防御：若 \texttt{max\_\allowbreak{}iter \% self.window != 0} 抛 \fn{ValueError}（双保险：外层 \texttt{superadmm\_box\_qp} 已经用 \texttt{max\_\allowbreak{}iter \% window == 0} 过滤过一次，这里防止用户绕过顶层直接调用 \fn{graph.solve} 时跑超）。
+  \item 调用 \texttt{\_bound} 和 \texttt{\_initial\_point} 后执行一长串原位拷贝（第 519--536 行），其中：
+\end{itemize}
+  \begin{itemize}
+    \item \texttt{self.K.copy\_(Q)}：形参 \fn{Q} 接收的是核矩阵 \texttt{K\_BB}（不含 Hessian）；
+    \item \texttt{extra\_diag} 为空则 \texttt{self.hessian.zero\_()}，否则 \texttt{copy\_}（并用 \texttt{\_diag} 确保 $(b, m)$ 形状）；
+    \item \texttt{self.Qdiag.copy\_\allowbreak{}(torch.diagonal(self.K).unsqueeze(1) + self.hessian)}：这里 \texttt{torch.diagonal(self.K)} 创建的是一个对角线视图，\fn{.unsqueeze(1)} 后与 \fn{self.hessian} 相加得到新临时张量再 \texttt{copy\_} 进固定地址的 \fn{self.Qdiag}——既算得快又不会改变 \fn{self.Qdiag} 的地址；
+    \item 重置 \fn{self.X, self.Z} 为 \fn{initial}，\texttt{self.Ydual.zero\_()}，\texttt{self.R.fill\_\allowbreak{}(self.rho0 if rho0 is None else rho0)}（注意 \fn{rho0} 形参允许调用方临时覆盖初始 \fn{R}，顶层没传所以用 \fn{self.rho0}）；
+    \item 用一次 GEMM 算初始点目标 \fn{f0}，\texttt{self.best\_\allowbreak{}f.copy\_\allowbreak{}(f0)}，\texttt{self.best\_\allowbreak{}Z.copy\_\allowbreak{}(initial)}（\textbf{起点本身也纳入 \fn{best} 候选}——万一内层迭代没降下去，至少还能返回起点，不会返回比起点更差的点！\texttt{\_solve\_eager} 第 320 行也有同样的 \texttt{best\_\allowbreak{}f = f0.clone(), best\_\allowbreak{}Z = X.clone()}，这也是返回质量的重要兜底）。
+  \end{itemize}
+\begin{itemize}
+  \item 回放循环（第 540--559 行）最多执行 \texttt{(max\_\allowbreak{}iter + window - 1) // window}（向上取整）次，但因为 \texttt{max\_iter} 能被 \fn{window} 整除，恰好最多 \texttt{max\_iter // window} 次。每次先 \texttt{self.graph.replay()}，设 \texttt{iterations = min(window * self.window, max\_\allowbreak{}iter)}（变量名 \fn{window} 这里被 Python \texttt{for window in range(.\allowbreak{}.\allowbreak{}.\allowbreak{})} 覆盖成了当前是第几个 window 的序号 1,2,3\dots，而乘的是 \fn{self.window} 属性窗口大小——同一个名字两种用途，代码靠 \fn{self.window} 区分所以没出错，读代码时别混淆）；接着在图外算 \fn{eps, fZ}，原位更新 \texttt{best\_f/best\_Z}（与 \texttt{\_update\_best} 等价的手写内联，为的是保持 \texttt{self.best\_f.copy\_} 静态缓冲语义），最后 \texttt{if bool(converged.all()) or iterations >= max\_\allowbreak{}iter: break}。
+  \item 返回值打包：注意 \texttt{SuperADMMResult(X=self.\allowbreak{}X, Z=self.\allowbreak{}Z, .\allowbreak{}.\allowbreak{}.\allowbreak{})} 里传的是\textbf{静态缓冲对象本身}（没有 \fn{clone()}）！而外层 \fn{minimize} 拿到后做了 \texttt{candidate = torch.\allowbreak{}clamp(.\allowbreak{}.\allowbreak{}.\allowbreak{})}（\fn{torch.clamp} 不带下划线是非原位函数，会返回一个新张量）并立即用 \fn{torch.where(...)} 生成新的 \fn{alpha} 张量，因此外层在返回给 \fn{Joker} 之前已经把需要的数值拷成了独立新张量，不会在后面下一次 \fn{graph.solve} 回放覆盖静态缓冲时把已经返回的结果改坏。这是一个“内部返回静态缓冲引用省拷贝、调用者外层立即 clamp 拷贝”的配合契约——如果外部用户直接拿 \fn{graph.solve(...).X} 存起来，下一次 \fn{solve} 时那个 Tensor 内容会被覆盖！值得在报告里提醒读者。返回的 \texttt{n\_\allowbreak{}pcg\_\allowbreak{}iters\_\allowbreak{}total = iterations * self.cg\_\allowbreak{}steps * self.m}（总迭代内步数，虽然中间部分 PCG 只是内步不代表收敛线性方程数，作为工作量统计口径足够）。
+\end{itemize}
+
+\section{尾块精确 Cholesky 求解器 \texttt{solve\_cholesky\_box\_qp}（第 585--654 行）}
+当尾块触发路由（\texttt{n != main\_block\_size} 且 \texttt{stop\_\allowbreak{}mode == "eps\_\allowbreak{}cert"}）时调用它。它的外环 DW-ADMM 和 \texttt{\_solve\_eager} 完全一致（更新 \fn{Z, Ydual, R}，每 \fn{window} 算 \texttt{eps\_cert} 并更新 \texttt{best\_f/best\_Z}，到 \texttt{eps\_target} 提前 break），唯一差别是\textbf{用 Cholesky 精确解代替 \texttt{\_fixed\_pcg}}：
+
+\begin{lstlisting}
+Q = K + torch.diag_embed(hessian[:, 0]) if m == 1 else None
+if m > 1:
+    Q = K.unsqueeze(0).expand(m, n, n).contiguous()
+    indices = torch.arange(n, device=device)
+    Q[:, indices, indices] += hessian.T
+...
+if m == 1:
+    A = Q.clone()
+    A.diagonal().add_(shift[:, 0])
+    factor = torch.linalg.cholesky(A)
+    X = torch.cholesky_solve(rhs, factor)
+else:
+    A = Q.clone()
+    indices = torch.arange(n, device=device)
+    A[:, indices, indices] += shift.T
+    factor = torch.linalg.cholesky(A)
+    X = torch.cholesky_solve(rhs.T.unsqueeze(-1), factor).squeeze(-1).T
+\end{lstlisting}
+\begin{itemize}
+  \item \fn{hessian} 通常是 \fn{1/c}（常数矩阵），但每列允许不同；当 \fn{m == 1} 时 \texttt{torch.diag\_\allowbreak{}embed(hessian[:, 0])} 把长度 \fn{n} 的向量转成 $(n, n)$ 对角矩阵预先加进 \fn{Q}；每轮迭代只需 \fn{A = Q.clone()} 再把本轮变化的 \fn{shift[:, 0]}（即 $\sigma + R$）加到 \fn{A} 对角线，做 \texttt{torch.\allowbreak{}linalg.\allowbreak{}cholesky(A)} 分解回代。每轮分解一个 $n \times n$ 矩阵（尾块 \fn{n} 较小，如 671 或更小）。
+  \item 当 \fn{m > 1}（多目标尾块）：预先把 \fn{K} 扩展复制成 $(m, n, n)$ 三维张量并把 \fn{hessian.T} 加到每片对角线上；每轮克隆 \fn{A} 并给第 \fn{k} 片加 \fn{shift.T[k]}，调 \texttt{torch.linalg.cholesky}（原生支持批量维度 \fn{(..., n, n)}）批量分解，再用 \texttt{torch.cholesky\_\allowbreak{}solve(rhs.T.unsqueeze(-1), factor)} 解批量右端（\fn{rhs} 是 $(n, m)$，转置成 $(m, n)$ 后 \fn{unsqueeze(-1)} 成 $(m, n, 1)$ 作为 $m$ 个独立系统的各自右端向量，解完 \fn{squeeze(-1).T} 还原回 $(n, m)$）。矩阵维度变换很绕，按这个 shape 变化记就不会错。
+  \item \fn{R} 更新这里直接用 \texttt{torch.\allowbreak{}clamp(.\allowbreak{}.\allowbreak{}.\allowbreak{}, max=config.\allowbreak{}rbound)} 和 \texttt{min=1.0/config.rbound}（因为这里 \fn{bound} 本来就不收缩，直接写 \fn{config.rbound} 常数比维护 \fn{bound} 张量更简洁）。
+  \item \textbf{局部变量 \texttt{r\_dual} 的未初始化分支}（第 636 行）：
+    \begin{lstlisting}
+if config.collect_stats and r_dual is None:
+    r_dual = (K @ X + hessian * X - Y + Ydual).abs().amax(dim=0)
+    \end{lstlisting}
+    第 585--635 行没有给局部变量 \texttt{r\_dual} 赋初值。当默认 \texttt{collect\_stats=False} 时，Python 的 \fn{and} 对第一个 \fn{False} 条件短路，不再求值 \texttt{r\_dual is None}，因此默认路径正常执行并在第 648 行返回 \texttt{r\_dual=None}。触发 \fn{UnboundLocalError} 需要同时满足两个条件：进入尾块 Cholesky 路径（\texttt{n != main\_block\_size} 且 \texttt{stop\_mode="eps\_cert"}），并开启 \texttt{--collect-stats}。正式生产配置默认关闭该选项，验收测试也未覆盖该组合；在函数初始化段补一行 \texttt{r\_dual = None} 即可消除这一触发条件。
+\end{itemize}
+
+\section{顶层入口 \texttt{superadmm\_box\_qp} 与批量封装（第 657--733 行）}
+最后看统一入口（第 657--724 行）的完整路由顺序（在第 \ref{sec:graph-infra} 节讲过 \texttt{can\_graph} 条件，这里按代码执行顺序总结成精确的判定树）：
+
+\begin{enumerate}
+  \item \texttt{config = config or SuperADMMConfig()}：没传配置则用默认配置。
+  \item 四道参数校验（第 671--678 行）：
+    \begin{itemize}
+      \item \texttt{stop\_mode} 不是 \texttt{"eps\_cert"} 或 \fn{"kkt"} $\to$ \fn{ValueError}；
+      \item \texttt{stop\_\allowbreak{}mode == "eps\_\allowbreak{}cert"} 但 \texttt{mu\_\allowbreak{}low is None or mu\_\allowbreak{}low <= 0} $\to$ \texttt{ValueError("eps\_\allowbreak{}cert requires a positive mu\_\allowbreak{}low")}；
+      \item \fn{Y} 不是 Tensor 或维度不是 2（必须是 $(n, m)$ 二维张量）$\to$ \fn{ValueError}；
+      \item \fn{K} 不是 Tensor $\to$ \fn{TypeError}（强制稠密矩阵）。
+    \end{itemize}
+  \item 计算 \fn{n, m = Y.shape} 和布尔条件 \texttt{can\_graph}（\texttt{eps\_cert} + \texttt{use\_graph} + \texttt{Y.is\_cuda} + \fn{FP32} + \texttt{max\_\allowbreak{}iter \% window == 0} + 主块尺寸匹配）。
+  \item 若 \texttt{can\_\allowbreak{}graph and graph\_\allowbreak{}cache is not None}：查 11 元组缓存键；未命中则构造新的 \fn{GraphedDWADMM}（构造时立即完成 warmup 和图捕获！所以第一次调用某个块尺寸的求解时耗时几秒，就是 \texttt{GraphedDWADMM.\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}} 里 warmup 触发了 \fn{torch.compile} 编译和随后的捕获）并存入缓存；随后调 \fn{graph.solve(...)} 返回结果。注意如果 \texttt{can\_graph} 为真但调用者没传 \texttt{graph\_cache}（即为 \fn{None}），会跳过 Graph 继续往下走——FP32 CUDA 主块也会走最后的 eager。
+  \item 若没走 Graph，检查尾块条件 \texttt{main\_\allowbreak{}block\_\allowbreak{}size is not None and n != main\_\allowbreak{}block\_\allowbreak{}size and config.stop\_\allowbreak{}mode == "eps\_\allowbreak{}cert"}：成立则走 \texttt{solve\_\allowbreak{}cholesky\_\allowbreak{}box\_\allowbreak{}qp}。
+  \item 其余一切情况：走 \texttt{\_solve\_eager}。
+\end{enumerate}
+
+文件最后还有一个便捷批量函数 \texttt{solve\_\allowbreak{}box\_\allowbreak{}qp\_\allowbreak{}batch(K, Y, lower, upper, **kwargs)}（第 727--733 行）：从 \fn{kwargs} 里把属于 \fn{SuperADMMConfig} 字段名的键弹出组装成 \texttt{SuperADMMConfig(**cfg)}，单独弹出 \fn{X0}，剩余 kwargs 直接传给 \texttt{superadmm\_box\_qp}（仓库内主路径没用它，属于外部兼容辅助函数）。
+
+优化器模块的分工由此收束：\textbf{\fn{admm.py} 把损失转成二次加盒的形式并在 GPU 上做无同步的按列接受筛选；\src{superadmm\_qp.py} 以动态权重 PCG 或 Cholesky 解这个盒 QP，通过固定步数、原位状态更新和 CUDA Graph 消除发射与同步开销，并返回满足盒约束的 \texttt{Z\_best}。}
+
+精确核路线从数据供应、核值计算到内层求解的主链到此闭合。当样本数极大、转而采用显式随机特征时，第 \ref{ch:joker-core} 章的 \fn{InexactJoker} 会把 \fn{gram}、\fn{kgrad} 与权重更新委托给 \src{src/kernels/rff.py} 和 \src{src/kernels/fastfood.py}——下一章展开这条近似特征分支的代码。

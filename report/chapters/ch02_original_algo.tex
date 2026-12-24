@@ -1,0 +1,144 @@
+\chapter{原本算法：执行流程与旧实现瓶颈}
+\label{ch:original}
+
+第 \ref{ch:background} 章的块子问题把单步显存需求压到了 $O(b^2)$，但一个外层步仍要计算块外交叉贡献、求解 $b$ 维盒约束子问题并刷新全局状态。这三件事在官方实现中各占多少时间，取决于算法步骤如何映射到 GPU 算子和 kernel 启动。\src{joker-v2} 的 Infra 设计，正是针对 \src{joker-paper} 在这些步骤上暴露的瓶颈，并结合块内 QP 求解器的执行特点建立起来的。
+
+\section{对照代码：\src{joker-paper} 与 \src{joker-v2}}
+
+本报告涉及两份代码库：
+\begin{itemize}
+  \item \src{joker-paper}：ICML 2025 论文官方代码，模型类名为 \fn{Uoker} / \fn{InexactUoker}。外层是 DBCD，内层用信赖域（Trust Region, TR）+ 截断 CG-Steihaug 求解，不使用 KeOps 或 ADMM。
+  \item \src{joker-v2}：本报告分析的单 GPU 实现（commit \fn{d8fecfd}）。保留 DBCD 外层框架，引入全局 $\beta = \Kmat\alpha$ 缓存、KeOps 与手写 Triton 核后端、多目标列形状 $(N, m)$，内层采用基于 superADMM（Dynamic-Weighting ADMM，动态权重 ADMM，文献 \cite{verheijen2025superadmm}）的 DW-ADMM 求解器 \fn{superadmm_box_qp}。\src{src/optim/__init__.py} 中 \texttt{make\_\allowbreak{}optimizer("admm")} 是 \fn{"superadmm"} 的别名，两者构造同一个 \fn{SuperADMMOptimizer} 类。
+\end{itemize}
+
+下面先给出这一外层框架的共同结构，再按 \src{joker-paper} 的执行流程定位具体的 GPU 瓶颈。
+
+\section{外层框架：对偶块坐标下降（DBCD）}
+
+式 \eqref{eq:dual-min} 中，损失项 $\sum_i d_i(\alpha_i)$ 逐样本独立，样本之间的耦合全部集中在二次项 $\frac12 \av^\top \Kmat \av$。每次只选 $b$ 个样本（下标集合 $B$，典型值 $b = 2048$），固定其余系数 $\alpha_{-B}$，块内子问题便只需要 $\Kmat_{BB}$。$b=2048$ 时这个矩阵在 FP32 下仅占 $16\ \text{MiB}$，单卡显存足以同时容纳它与内层求解缓冲。
+
+块选择策略上，论文和代码采用\textbf{预先固定块划分}（按原始顺序每 $b$ 行一块：$[0, b), [b, 2b), \dots$，最后一块不足 $b$ 行时取余数），每个外层步再从固定块列表里挑一块。选块不用贪心（Gauss--Southwell）策略，原因是评估“哪个块梯度最大”本身就要先算出所有块的梯度，在大规模数据上等同于每步扫描全量样本。
+
+随机选块的具体实现是 \texttt{random.choices(self.block\_\allowbreak{}list, weights=self.prob\_\allowbreak{}list, k=1)[0]}：按权重\textbf{等概率、有放回}地抽一块，同一块可能连续被抽中，个别块也可能在一段时间内未被抽中。外层默认不根据验证集精度提前终止训练，而是固定跑满 \fn{max_iter}（默认 $10{,}000$）步。
+
+\section{论文与 \src{joker-paper}：DBCD-TR 的执行流程}
+
+\subsection{外层循环（对应论文 Algorithm 3）}
+\src{joker-paper/src/uoker.py:105-128}（精确核 \fn{Uoker}）与 \src{joker-paper/src/uoker.py:250-275}（RFF \fn{InexactUoker}）的代码骨架如下（删去注释与日志细节）：
+
+\begin{lstlisting}[caption={\src{joker-paper} 外层循环核心代码}, label={lst:paper-loop}]
+# Uoker.fit (src/uoker.py)
+blk = self.opt_blocks.random_pick()
+blk_data, blk_label, blk_ind = blk.data, blk.label, blk.blk_ind
+K_blk = self.gram_fcn(blk_data, blk_label)
+K_grad = self.kgrad_fcn(blk_data, blk_label)
+K_grad_rest = K_grad - K_blk.mv(self.alpha[blk_ind])
+self.alpha[blk_ind] = self.optim.minimize(
+    self.criterion, K_blk, K_grad_rest, self.alpha[blk_ind], blk_label,
+    max_iter=max_iter_subprob, max_region_size=max_region_size, **kwargs)
+# ... 每隔 region_shrink_freq 步：max_region_size *= region_shrink_rate
+
+# InexactUoker.fit (RFF 版本，第 262--275 行) 多出 update_beta:
+# self.update_beta(self.alpha[blk_ind], new_alpha, blk_data, blk_label)
+\end{lstlisting}
+
+这里的变量含义是：\fn{K_blk} 为当前块的核矩阵（分类任务还会乘上标签外积 $y_i y_j$，见 \src{joker-paper/src/uoker.py:54}），\fn{K_grad} 为 $K_{B,:}\alpha$（当前块对所有训练样本的核预测），减去块内自作用 \fn{K_blk.mv(alpha_B)} 后得到块外交叉贡献 \fn{K_grad_rest}。
+
+RFF 版本把 $M$ 维特征空间权重记为 \fn{self.beta}（注意这里和 \src{joker-v2} 一样存在命名复用），用
+\[
+  K_{BB} \approx \Phi_B \Phi_B^\top, \qquad
+  K_{B,:}\alpha \approx \Phi_B \beta_{\text{feat}}, \qquad
+  \theta_{\text{feat}} \leftarrow \theta_{\text{feat}} + \Phi_B^\top (\alpha_B^{\text{new}} - \alpha_B)
+\]
+来避免直接面对 $N \times N$ 的核矩阵（对应 \src{joker-paper/src/uoker.py:301-330}）。
+
+\subsection{内层求解器：信赖域与截断 CG-Steihaug}
+原始论文与官方代码的内层求解器为 \texttt{TrustRegionOptimizer}（LogLoss 使用子类 \texttt{LogLossTrustRegionOptimizer}），位于 \src{joker-paper/src/optim/trust_region.py}。核心机制是在当前点 $\alpha$ 附近构造二次模型，并把试探步限制在半径为 $\Delta$ 的可信区域内。
+
+\begin{algobox}{DBCD-TR 内层一步的执行流程（按 \src{joker-paper/src/optim/trust_region.py:17-87}）}
+\begin{enumerate}
+  \item 设置初始半径 $\Delta = 0.25 \times \text{max\_region\_size}$（外层默认 \texttt{max\_\allowbreak{}trust\_\allowbreak{}region\_\allowbreak{}size=4}，\fn{blksz=512}，\texttt{max\_\allowbreak{}iter\_\allowbreak{}subprob=50}）。
+  \item 第 \fn{lp_tr} 轮循环（最多 \fn{max_iter} 次）：
+  \begin{itemize}
+    \item 计算当前 Hessian 对角 \texttt{Hd = criterion.\allowbreak{}hess(alpha, y)}，显式拼出矩阵 \texttt{Q = Hd.diag() + K\_\allowbreak{}blk}（第 48 行）；
+    \item 计算当前梯度 \texttt{g = criterion.grad(alpha, y) + K\_\allowbreak{}grad\_\allowbreak{}rest + K\_\allowbreak{}blk.mv(alpha)}（第 49 行）；
+    \item 调 \fn{_conjgrad_steihaug}（\src{trust_region.py:89-134}）：从 $p = 0$ 开始跑共轭梯度法求近似解方向 $p$，最多 \fn{cg_max_iter=100} 步，要求 $\norm{p}$ 不超过半径 $\Delta$ 且不碰盒约束边界——
+      \begin{itemize}
+        \item 若候选步 \fn{p_cand} 范数超过 \fn{region_size}：解一元二次方程求交点参数 $\tau$（第 112--116 行），令 $p \leftarrow p + \tau d$ 后 \fn{break}（这就是“Steihaug 截断”里的球面截断）；
+        \item 否则若 \texttt{torch.\allowbreak{}any(p < l) or torch.\allowbreak{}any(p > u)}：直接 \fn{break}（盒截断是启发式的，碰界就停）；
+        \item 循环末尾再统一 \texttt{p = torch.\allowbreak{}clamp(p, l, u)}。
+      \end{itemize}
+    \item 计算实际下降与二次模型预测下降的比值 $\rho$（第 57--62 行）：
+      \[
+        \text{denominate} = \frac12 p^\top Q p + g^\top p,\qquad
+        \rho = \frac{J(\alpha + p) - J(\alpha)}{\text{denominate}};
+      \]
+    \item 按 $\rho$ 调整半径与是否接受步：若 $\rho < 0.25$ 则半径乘 $0.25$；若 $\rho > 0.75$ 且步顶到了边界（\fn{on_the_boundary}）则半径乘 $2$（上限 \fn{max_region_size}）；若 $\rho > \eta$（默认 $\eta = 0.125$）则接受 $\alpha \leftarrow \alpha + p$；若连续超过 3 次 $\rho < 0$ 则提前放弃该块返回当前 \fn{alpha}。
+  \end{itemize}
+\end{enumerate}
+\end{algobox}
+
+\begin{caveatbox}[论文伪代码与 \src{joker-paper} 代码的两处差异]
+（1）论文 Algorithm 1 写 $\rho_k < 0.5$ 时半径除以 4，而 \src{joker-paper/src/optim/trust_region.py:77-78} 代码写的是 \fn{rho < 0.25} 时 \texttt{region\_\allowbreak{}size *= 0.25}；
+（2）原代码每隔 \fn{region_shrink_freq}（默认 $1000$）个外层步，无条件执行 \texttt{max\_\allowbreak{}region\_\allowbreak{}size *= region\_\allowbreak{}shrink\_\allowbreak{}rate}（默认 $0.5$，\src{uoker.py:149-150}），即全局半径上限随训练进程单调收缩。这两个参数在 \src{joker-v2} 中仅为兼容旧调用签名而保留在参数列表里（见 \ref{sec:fit-args-compat} 节），不再传入求解器。
+\end{caveatbox}
+
+\subsection{\src{joker-paper} 为什么慢：六个具体的代码级瓶颈}
+
+\begin{enumerate}
+  \item \textbf{精确模式没有全局 $\Kmat\alpha$ 缓存，每个外层步都重新扫全量数据算交叉项。}
+    看 \src{joker-paper/src/uoker.py:181-187}：
+    \begin{lstlisting}
+def _Kgrad_regression_fcn(self, x, y):
+    res = torch.zeros(x.size(0), device=self.device, dtype=self.dtype)
+    for blk in self.data_blocks:
+        blk_ind = blk.blk_ind
+        res += (self.kernel(x, blk.data).mv(self.alpha[blk_ind]))
+    return res
+    \end{lstlisting}
+    外层 \texttt{for e in range(max\_\allowbreak{}iter)}（默认 $10{,}000$ 步）套着内层 \texttt{for blk in self.data\_\allowbreak{}blocks}（约 $N/\text{data\_blksz}$ 块，若 $N=463{,}715, \text{data\_blksz}=1024$ 则每步循环约 $453$ 次！）。每次循环调用 \texttt{self.\allowbreak{}kernel(x, blk.\allowbreak{}data)} 物化一个 $2048 \times 1024$ 稠密核矩阵，再 \fn{.mv} 做矩阵乘向量。单个外层步因此产生数百次核矩阵物化、同次数量的 \fn{.mv} 调用与 Python 循环开销，并伴随频繁的张量分配与显存读写。
+
+  \item \textbf{距离矩阵计算产生多个大张量临时副本，且计算停留在 GEMV，未进入 Tensor Core GEMM。}
+    原版 \src{joker-paper/src/kernels/kernel.py:4-10} 先用 \fn{torch.pow}、\fn{expand} 相加构造 \fn{dist_matrix}，再 \fn{addmm_}、\fn{F.relu}、\fn{torch.exp}——每一步都是独立的 PyTorch eager 算子，都要从全局显存读回中间结果再写回。\fn{.mv}（GEMV）还是典型的访存受限操作：读一遍矩阵的字节量很大，做的算术运算很少，GPU 的 Tensor Core 根本用不上（GEMV 用不了二维块乘矩阵的 Tensor Core 路径）。
+
+  \item \textbf{RFF 版本对同一块数据重复做 3 次投影。}
+    在 \src{joker-paper/src/uoker.py} 的 RFF 流程里：\fn{_reg_gram_fcn} 调一次 \fn{self.rff(x)} 算 $\Phi_B\Phi_B^\top$；\fn{kgrad} 流程再算 $\Phi_B \beta$；求解结束后 \fn{_reg_update_beta}（第 327--330 行）更新权重时又调一次 \fn{self.rff(blk_data)} 算 $\Phi_B^\top \Delta\alpha$。\fn{rff(x)} 的核心是稠密矩阵乘 \fn{x.mm(W)} 加 \fn{cos}，$M$ 大时非常贵，同一块投影被重复计算三次。此外投影未沿 $M$ 维分块，需要一次性物化 $(b, M)$ 特征矩阵：$b=2048, M=100{,}000$ 时单份 FP32 特征就占约 $781\ \text{MiB}$。
+
+  \item \textbf{TR 内层反复分配矩阵、重复算 GEMV。}
+    \src{trust_region.py:48} 每个 TR 轮次都执行 \fn{Hd.diag() + K_blk}：\fn{Hd.diag()} 把长度为 $b$ 的向量扩展成 $b \times b$ 矩阵再和 \fn{K_blk} 相加，每次新分配一块 $b \times b$ 显存。其实对 MSE、Huber、SVM，\fn{Hd} 恒等于常数 $1/c$，\fn{Q} 在整个块求解过程中根本没变，却在每一轮重算。此外 \fn{g}、\fn{target_obj(alpha)}、\texttt{target\_\allowbreak{}obj(alpha+p)}、\fn{quad_model(p)} 里加起来要算 4 次以上的 \fn{K_blk.mv(...)} 或 \fn{Q.mv(...)}（尽管论文伪代码本来设计了增量维护 $\bar{g} \leftarrow \bar{g} + \Kmat_{BB} s$，代码并没有这么做）。
+
+  \item \textbf{内层几乎每个判断都在做 CPU--GPU 同步。}
+    在 \src{trust_region.py} 里，第 58 行 \texttt{if denominate == 0:}、第 64 行 \texttt{if torch.\allowbreak{}isnan(rho).\allowbreak{}item():}、第 70 行 \fn{if rho < 0:}（\fn{rho} 是 GPU 上的 0 维张量，Python \fn{if} 会隐式把它转成 bool）、第 98 行 \fn{if r2old < cg_tol:}、第 109 行 \texttt{if torch.norm(p\_\allowbreak{}cand) > region\_\allowbreak{}size:}、第 121 行 \texttt{if torch.\allowbreak{}any(p < l) or torch.\allowbreak{}any(p > u):} 都会迫使 CPU 停下来等待 GPU 把当前排队的计算全部做完，再把一个标量从显存拷回内存。
+    \begin{gpuprimer}[CPU--GPU 同步为什么会让 GPU 空转]
+      GPU 默认异步执行：CPU 把 kernel 发射到队列后立即返回，继续发射后续 kernel，队列里积压的任务让 GPU 始终有活可干。\fn{if gpu_tensor > 0:} 或 \fn{.item()} 需要读取张量的具体数值来决定 Python 分支，CPU 必须等 GPU 执行完队列中此前全部任务（\textbf{pipeline drain}），再通过 PCIe 把标量拷回主机。同步一结束，GPU 队列已被排空，只能等 CPU 重新发射下一批 kernel。内层 CG 最多有 $50 \times 100 = 5000$ 次迭代，这类停顿随之重复成千上万次。
+    \end{gpuprimer}
+
+  \item \textbf{块索引每次重建与高级索引拷贝。}
+    原版 \src{joker-paper/src/optim/blk.py:34-43} 中，访问 \fn{blk.data} 会触发 \texttt{self.data\_\allowbreak{}store[self.blk\_\allowbreak{}ind]}，而 \fn{blk_ind} 属性每次访问都新建一个 CPU 张量 \texttt{torch.\allowbreak{}arange(start, end)}（还没指定 device）。在 GPU 张量上用 CPU 下标做高级索引不仅发生额外的数据拷贝，还会分配新张量，而不是像 \src{joker-v2} 的 \fn{narrow} 那样直接返回原显存的一段零拷贝视图。
+\end{enumerate}
+
+\section{从旧瓶颈到 \src{joker-v2} Infra 的总览对照}
+
+表 \ref{tab:bottleneck-map} 把上述瓶颈与 \src{joker-v2} 的机制一一对齐。第 \ref{ch:infra} 章按一次外层迭代的执行顺序展开这些机制的原理，第 \ref{ch:joker-core}--\ref{ch:task-cli} 章给出对应源码实现。
+
+\begin{table}[htbp]
+\centering
+\caption{旧实现的瓶颈与 \src{joker-v2} 对应的 Infra 对策}
+\label{tab:bottleneck-map}
+\small
+\begin{tabularx}{\linewidth}{L{4.6cm}Y L{2.2cm}}
+\toprule
+旧实现瓶颈 & \src{joker-v2} 对策 & 详解位置 \\
+\midrule
+每步扫全量算 $K_{B,:}\alpha$，无全局预测缓存 & 精确核维护 $\beta = \Kmat\alpha$ 增量不变量，块外常数项降为 $\beta_B - \Kmat_{BB}\alpha_B$ & \ref{sec:beta-invariant} \\
+GEMV 物化 $b \times N$ 矩阵且临时张量多，用不上 Tensor Core & Triton 融合 kernel：内层 \fn{tl.dot} 走 Tensor Core，核函数与乘向量归约融合在一个 kernel 内；Split-N 补足并行 CTA 数 & \ref{sec:triton-infra}、\ref{sec:split-n} \\
+RFF 对同一块做 3 次投影，并一次性物化 $(b, M)$ 大特征 & RFF 单遍 \fn{forward_train} 同时产出 Gram、cross 和 BF16 特征缓存，按 \fn{m_chunk} 分块计算 & \ref{sec:rff-infra} \\
+TR 每轮重算 \fn{Hd.diag() + K_blk}、重复做块内 GEMV & 稠密 \fn{K} Tensor 接口，hessian 以向量分离传入；\fn{Qdiag} 取精确对角，\fn{Y} 公式代数消去重复的 $K\alpha$ & \ref{sec:pcg-infra}、第 \ref{ch:optimizer} 章 \\
+TR 对 \fn{rho}、CG 范数与越界判断频繁同步 CPU--GPU & 固定步数 \fn{cg_steps} 无分支 PCG；\fn{eps_cert} 每 \fn{window} 步检查一次；返回 \fn{Z_best} 保证零盒违反 & \ref{sec:pcg-infra}、\ref{sec:eps-cert} \\
+深层 Python 循环产生大量未融合小 kernel launch & \texttt{torch.\allowbreak{}compile(fullgraph=True)} 融合 PCG 向量操作 + CUDA Graph 按 window 整体录制回放 & \ref{sec:graph-infra} \\
+所有损失共用通用迭代模板 & 二次损失 \fn{n_sqp=1}，MSE 直接 Cholesky；非二次用 \fn{torch.where} 按列无同步接受/拒绝；SVR 回退 eager KKT & \ref{sec:admm-routing} \\
+块下标每次新建 CPU \fn{arange} 并做高级索引 gather & 设备端下标配合 \fn{narrow} 零拷贝切片；\fn{physical_shuffle} 后块为连续区间；热路径仅留 NVTX 标签 & \ref{sec:beta-invariant}、\ref{sec:outer-infra} \\
+数据超出显存时逐块同步搬上 GPU & out-of-core 两块 pinned + 两块 GPU buffer + 双流异步预取与流式评估 & \ref{sec:ooc-infra} \\
+\bottomrule
+\end{tabularx}
+\end{table}

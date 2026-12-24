@@ -1,0 +1,364 @@
+\chapter{数据集任务、CLI 配置与实验入口实现：\fn{task/}、\texttt{run\_config.py}、\fn{experiments.py}}
+\label{ch:task-cli}
+
+前面各章的组件要靠一条外部装配链串联起来才能跑一次正式实验。本章按从数据文件到结果落盘的顺序覆盖以下文件：
+\begin{itemize}
+  \item \texttt{src/static\_config.py}（4 行）：定义全局常量 \texttt{DATA\_\allowbreak{}DIR = "/data/apple/dataset"}（数据集根目录，使用时改成本地路径）和 \texttt{MACHINE\_\allowbreak{}NAME = "Machine0"}（CSV 汇总文件名标识）。
+  \item \texttt{src/task/\_\_init\_\_.\allowbreak{}py}（3 行）：\texttt{from .task import make\_\allowbreak{}task} 并设置 \texttt{\_\allowbreak{}\_\allowbreak{}all\_\allowbreak{}\_\allowbreak{} = ["make\_\allowbreak{}task"]}。
+  \item \src{src/task/task.py}（277 行）：数据加载、标准化、标签变换和评价指标。
+  \item \texttt{src/run\_config.py}（167 行）：所有命令行参数的注册、解析与转换。
+  \item \src{src/experiments.py}（151 行）：完整实验执行流程与 JSON/CSV 结果落盘。
+\end{itemize}
+
+这条装配链的数据流是：磁盘 NPZ 文件 $\to$ \fn{FeatureNormalization} 与标签变换 $\to$ \fn{make_task} 统一数据集接口 $\to$ \texttt{RuntimeConfig} 解析并构造 criterion、kernel、optimizer 与模型 $\to$ \fn{experiments.py} 计时、评估并写出 JSON。
+
+\section{数据集与指标模块 \fn{src/task/task.py}}
+
+\subsection{工厂 \texttt{make\_task} 与标准化器 \fn{FeatureNormalization}（第 13--36 行）}
+\texttt{make\_\allowbreak{}task(dataset, do\_\allowbreak{}transform=True, do\_\allowbreak{}target\_\allowbreak{}transform=True)} 按字符串分派到五个类：\fn{"msd"} $\to$ \fn{MillionSong}、\fn{"susy"} $\to$ \fn{Susy}、\fn{"higgs"} $\to$ \fn{Higgs}、\fn{"cifar5m"} $\to$ \fn{Cifar5M}、\fn{"houseelec"} $\to$ \fn{HouseElec}；未知字符串抛 \fn{ValueError}。每个类都接收两个布尔开关（来自 CLI 的 \texttt{--do\_transform} 和 \texttt{--do\_\allowbreak{}target\_\allowbreak{}transform}，默认都为 \fn{True}）。
+
+\texttt{FeatureNormalization} 是一个简单的仿射标准化工具：
+\begin{lstlisting}
+class FeatureNormalization:
+    def __init__(self, mean: torch.Tensor, std: torch.Tensor):
+        self.mean = mean
+        self.istd = 1/(std + torch.finfo(std.dtype).eps)
+
+    def __call__(self, x: torch.Tensor):
+        return (x - self.mean) * self.istd
+
+    def inverse(self, x: torch.Tensor):
+        return x * (1/self.istd) + self.mean
+\end{lstlisting}
+\begin{itemize}
+  \item \fn{self.istd} 是“逆标准差”（inverse standard deviation）的缩写——在 $x$ 分母里先加 \texttt{torch.\allowbreak{}finfo(std.\allowbreak{}dtype).\allowbreak{}eps}（机器精度 epsilon，FP32 下约 $1.19 \times 10^{-7}$）防止某列特征方差为 0（常数列）时除零。\fn{eps} 加在分母的 \fn{std} 上而不是单独乘数上，所以正向变换是 $(x - \mu)/(\text{std} + \epsilon_{\text{mach}})$。
+  \item \texttt{\_\_call\_\_} 做正向标准化（注意它是返回新张量的函数式写法，\fn{x - self.mean} 新建张量、再乘 \fn{istd} 又新建张量，不原地修改输入）；\fn{inverse} 做逆变换 \texttt{x * (1/istd) + mean}（把标准化后的数据还原回原始物理尺度——比如百万歌曲数据集 MSD 的目标值是年份，标准化训练后评估指标要在真实年份尺度上算，就靠它还原）。
+  \item 统计量 \fn{mean} 和 \fn{std} 全部用\textbf{训练集}的均值和标准差计算（\texttt{self.X\_\allowbreak{}train.mean(axis=0)} 和 \fn{.std(axis=0)}），然后用同一组训练统计量去标准化测试集——这是防止测试集信息泄漏（data leakage）的标准机器学习做法。另外 PyTorch 的 \fn{Tensor.std(axis=0)} 默认是\textbf{无偏估计（除以 $n-1$）}，与 NumPy 默认的 \fn{ddof=0}（除以 $n$）略有差别——代码统一用 PyTorch 的 \fn{.std}，内部自洽。
+\end{itemize}
+
+\subsection{\fn{MillionSong}（MSD，第 38--78 行）}
+\begin{itemize}
+  \item 文件与 key：从 \texttt{\{DATA\_\allowbreak{}DIR\}/YP-MSD/msd\_\allowbreak{}train.npz} 和 \texttt{msd\_test.npz} 读取（先 \fn{np.load} 返回 NpzFile 对象，取出键 \fn{"X"} 和 \fn{"Y"}；\fn{Y} 做 \fn{.unsqueeze(1)} 变成二维 $(N, 1)$，全部转 FP32）。实测形状：\texttt{X\_train} 为 $(463{,}715, 90)$，\texttt{y\_train} 为 $(463{,}715, 1)$；测试集 $51{,}630$ 行。
+  \item 特征变换：\texttt{FeatureNormalization(X\_\allowbreak{}train.mean, X\_\allowbreak{}train.std)} 标准化 \texttt{X\_train} 和 \texttt{X\_test}，保存为 \fn{self.transform}（若 \texttt{do\_transform=False} 则 \texttt{self.transform=None}）。
+  \item 目标变换：若 \texttt{do\_\allowbreak{}target\_\allowbreak{}transform=True}，用 \texttt{FeatureNormalization(y\_\allowbreak{}train.mean, y\_\allowbreak{}train.std)} 标准化目标 \texttt{y\_train, y\_test} 并存为 \texttt{self.target\_\allowbreak{}transform}（否则 \fn{None}）。
+  \item \texttt{load\_data()}：返回四元组 \texttt{(self.X\_\allowbreak{}train, self.y\_\allowbreak{}train, self.X\_\allowbreak{}test, self.y\_\allowbreak{}test)}（所有数据集类都有这个方法，统一供 \src{experiments.py} 调用）。
+  \item \texttt{metric(self, y\_pred)}（第 64--78 行）：
+\end{itemize}
+  \begin{lstlisting}
+if self.target_transform is None:
+    y_pred_raw = y_pred.to("cpu")
+    y_test_raw = self.y_test.to("cpu")
+else:
+    y_pred_raw = y_pred.to("cpu") / self.target_transform.istd + self.target_transform.mean
+    y_test_raw = self.y_test.to("cpu") / self.target_transform.istd + self.target_transform.mean
+
+y_pred_raw_np = y_pred_raw.numpy()
+y_test_raw_np = y_test_raw.numpy()
+
+mse_raw = mean_squared_error(y_test_raw_np, y_pred_raw_np)
+rel_err = mean_squared_error(y_test_raw_np / y_test_raw_np, y_pred_raw_np / y_test_raw_np) ** 0.5
+return {"mse-raw": mse_raw, "rel_err": rel_err}
+  \end{lstlisting}
+  把预测和真实标签先转回 CPU，若做过目标标准化则除以 \fn{istd}（乘回 \fn{std + eps}）加回 \fn{mean} 还原为原始年份尺度。算两个指标：
+  \begin{itemize}
+    \item \fn{"mse-raw"}：原始年份尺度上的均方误差（用 sklearn 的 \texttt{mean\_squared\_error}，分母为样本数 $N$）；
+    \item \texttt{"rel\_err"}：写成 \texttt{mean\_\allowbreak{}squared\_\allowbreak{}error(y\_\allowbreak{}test / y\_\allowbreak{}test, y\_\allowbreak{}pred / y\_\allowbreak{}test) ** 0.5}。因为 \texttt{y\_test / y\_test} 是\textbf{全 1 向量}（假设标签非零），展开它等于
+      \[
+        \sqrt{\frac{1}{N_{\text{test}}} \sum_{i=1}^{N_{\text{test}}} \left(\frac{\hat{y}_i}{y_i} - 1\right)^2} = \sqrt{\frac{1}{N_{\text{test}}} \sum_{i=1}^{N_{\text{test}}} \left(\frac{\hat{y}_i - y_i}{y_i}\right)^2}.
+      \]
+      也就是\textbf{逐样本相对误差 $(\hat{y}_i - y_i)/y_i$ 的均方根（RMS）}，而不是整体向量范数比 $\norm{\hat{y}-y}_2/\norm{y}_2$！读懂这个定义才不会拿别的误差口径去比对 \src{README.md} 里的 $0.004482$ 和 $0.004498$。正式 MSD 验收阈值分别是 $\le 4.487\times 10^{-3}$（KRR）和 $\le 4.506\times 10^{-3}$（Huber）。返回的数值都是 Python \fn{float}（sklearn 返回值转 numpy 标量，\src{experiments.py:93} 会统一 \fn{float(value)}）。
+  \end{itemize}
+
+\subsection{\fn{Susy}（第 80--117 行）与 \fn{Higgs}（第 119--156 行）}
+这两个类代码结构几乎一模一样，合并说明差异：
+\begin{itemize}
+  \item 文件路径：Susy 是 \texttt{\{DATA\_\allowbreak{}DIR\}/susy/susy\_\allowbreak{}train.npz} 和 \texttt{susy\_test.npz}；Higgs 是 \texttt{\{DATA\_\allowbreak{}DIR\}/higgs/higgs\_\allowbreak{}train.npz} 和 \texttt{higgs\_test.npz}。key 都是大写 \fn{"X"}、\fn{"Y"}，\fn{Y} \fn{unsqueeze(1)} 成 $(N,1)$ 后 \fn{.float()}。
+  \item 特征变换：同样用 \texttt{FeatureNormalization} 按训练集统计量标准化。
+  \item 目标变换：若 \texttt{do\_\allowbreak{}target\_\allowbreak{}transform=True}，设 \texttt{self.target\_\allowbreak{}transform = lambda y: y*2 - 1}——把原始标签 \texttt{\{0, 1\}} 映射为分类用的 \texttt{\{-1, +1\}}；若 \fn{False} 则为 \fn{None}。
+  \item \texttt{metric(y\_pred)}（两者第 106--117 / 145--156 行逐字相同）：
+    \begin{itemize}
+      \item 把 \texttt{y\_pred} 和 \texttt{self.y\_test} 转成 CPU FP32 numpy 数组 \texttt{y\_pred\_np, y\_test\_np}；
+      \item 计算预测类别标签 \texttt{y\_\allowbreak{}pred\_\allowbreak{}cls = self.target\_\allowbreak{}transform((y\_\allowbreak{}pred >= 0)).to("cpu").numpy().astype(int)}：先判断连续预测值是否非负（\fn{>= 0} 得布尔张量），交给 \texttt{target\_transform}——这里要小心一个细节：\texttt{target\_transform} 是 \fn{lambda y: y*2 - 1}，对布尔张量 \fn{True*2-1 = 1}、\fn{False*2-1 = -1}，所以布尔值先变成了整数 $\pm 1$（在 FP32 或整数广播下成立），再转 numpy 后 \fn{.astype(int)} 得到整数 \{-1, +1\} 类别（若 \texttt{do\_\allowbreak{}target\_\allowbreak{}transform=False} 导致 \texttt{self.target\_\allowbreak{}transform=None}，这里调 \fn{None(...)} 会抛 \fn{TypeError}——因此分类任务必须保持 \texttt{do\_\allowbreak{}target\_\allowbreak{}transform=True} 才能用默认 \fn{metric}！）；
+      \item 真实类别 \texttt{y\_\allowbreak{}test\_\allowbreak{}cls = y\_\allowbreak{}test\_\allowbreak{}np.astype(int)}（因为 \texttt{self.y\_test} 已被映射成 $\pm 1$，直接转整数就是 $\pm 1$ 类别）；
+      \item 返回三个指标（都乘了 100，所以数值单位是百分数，例如 $78.62$ 表示 $78.62\%$）：\fn{"f1"} = \texttt{f1\_\allowbreak{}score(y\_\allowbreak{}test\_\allowbreak{}cls, y\_\allowbreak{}pred\_\allowbreak{}cls) * 100}（sklearn 默认二分类正类标签为 1，这里正类就是 $+1$，完全对应）；\fn{"auc"} = \texttt{roc\_\allowbreak{}auc\_\allowbreak{}score(y\_\allowbreak{}test\_\allowbreak{}np, y\_\allowbreak{}pred\_\allowbreak{}np) * 100}（ROC 曲线下面积，传入的是\textbf{连续预测分数} \texttt{y\_pred\_np} 而不是二值化后的类别——这是正确的 AUC 算法，用连续分数排序算出的 AUC 才有意义）；\fn{"acc"} = \texttt{accuracy\_\allowbreak{}score(y\_\allowbreak{}test\_\allowbreak{}cls, y\_\allowbreak{}pred\_\allowbreak{}cls) * 100}。
+    \end{itemize}
+\end{itemize}
+
+\subsection{\fn{Cifar5M}（第 158--233 行）——大数据量分片流式装载}
+CIFAR-5M 原始数据太大，不能一次性把 4 个训练分片全部解压读进内存再拼接。它的装载分两段计时（第 160--213 行）：
+
+\begin{enumerate}
+  \item \textbf{第一遍只读标签确定总样本数}（第 161--169 行）：
+    训练文件是 \texttt{\{DATA\_\allowbreak{}DIR\}/cifar5m/cifar5m\_\allowbreak{}part0.npz} 到 \fn{part3.npz} 共 4 片（测试是 \fn{part4.npz}）。循环打开前 4 个 NPZ（用 \texttt{with np.\allowbreak{}load(path) as part:} 上下文管理器确保文件句柄关闭），只取 \fn{part["Y"]}（原始整数标签 0–9）转成 \texttt{torch.from\_\allowbreak{}numpy(...)} 存进 \texttt{train\_labels} 列表。算 \texttt{n\_\allowbreak{}train = sum(label.numel() ...)}，立即预分配大矩阵 \texttt{self.X\_\allowbreak{}train = torch.empty((n\_\allowbreak{}train, 3072), dtype=torch.float32)}，\texttt{self.y\_\allowbreak{}train = torch.cat(train\_\allowbreak{}labels).long()}，删除标签临时列表。注意 NPZ 文件是 ZIP 压缩包，\fn{part["Y"]} 解压出的只是很小的标签数组，不占多少内存；\fn{X} 没有被读取。
+  \item \textbf{第二遍逐片把图像写入预分配大矩阵}（第 170--178 行）：
+    \begin{lstlisting}
+offset = 0
+for path in train_paths:
+    with np.load(path) as part:
+        raw_x = part['X']
+        rows = raw_x.shape[0]
+        target = self.X_train[offset : offset + rows].view(-1, 32, 32, 3)
+        target.copy_(torch.from_numpy(raw_x))
+        offset += rows
+        del raw_x, target
+    \end{lstlisting}
+    每次只解压当前这一片 \fn{part['X']}（原始形状 $(n_{\text{part}}, 32, 32, 3)$ uint8）。在预分配的 FP32 \texttt{X\_train} 里切出对应行区间 \fn{offset:offset+rows}，用 \texttt{.view(-1, 32, 32, 3)} 重解释形状成 4 维图像视图（\fn{view} 不分配新内存，只是改元数据，要求切片连续——行连续切片天然连续，\fn{view} 成功），再用 \texttt{target.copy\_\allowbreak{}(torch.from\_\allowbreak{}numpy(raw\_\allowbreak{}x))} \textbf{在拷贝的同时完成 uint8 像素值（0–255）到 FP32 浮点数的类型转换}，直接写进大矩阵的正确偏移位置！每片写完就 \texttt{del raw\_x} 释放当前解压出来的 uint8 数组，所以任意时刻内存里最多只有\textbf{一块解压出来的分片原始像素}加上目标 FP32 矩阵本身。测试集 \fn{part4.npz} 同样方式处理（先读 \fn{Y} 转 \fn{.float()} 存 \texttt{self.y\_test}——这里初始是一维浮点标签 $(N_{\text{test}},)$，下面再做 one-hot），把像素拷入预分配的 \texttt{(N\_test, 3072)} FP32 \texttt{X\_test}。记录 \texttt{load\_done} 时间点。
+  \item \textbf{原地标准化}（第 188--197 行）：若 \texttt{do\_transform=True}，用训练集均值 \fn{xmean} 和 \fn{std}，直接对 \texttt{X\_train} 和 \texttt{X\_test} 执行 \texttt{X\_train -= xmean}、\texttt{X\_train /= xstd} 等\textbf{原位}运算——因为矩阵有 45.8 GiB，原位操作避免再生成一份 45.8 GiB 的新矩阵导致峰值内存翻倍！注意这里直接除以 \fn{xstd}，没有像 \texttt{FeatureNormalization} 那样加 \fn{eps}。记录 \texttt{standardize\_done}。
+  \item \textbf{one-vs-rest（OvR）标签展开}（第 199--213 行）：若 \texttt{do\_\allowbreak{}target\_\allowbreak{}transform=True}，对 \texttt{y\_train}（此时还是 0–9 整数）执行：
+    \begin{lstlisting}
+self.y_train = F.one_hot(self.y_train.long(), num_classes=10).float()
+self.y_train *= 2
+self.y_train -= 1
+    \end{lstlisting}
+    \texttt{F.one\_\allowbreak{}hot(..., num\_\allowbreak{}classes=10)} 把整数标签变成 $(N, 10)$ 的 0/1 one-hot 矩阵，转 \fn{float()} 后乘 2 减 1 变成 \textbf{$\{-1, +1\}$} 矩阵：每个样本在自己真实类别那一列是 $+1$，其余 9 列是 $-1$。测试标签同样处理为 $(N_{\text{test}}, 10)$。于是 10 个二分类器可以共享同一组投影特征，由 \fn{InexactJoker} 维护一个 $(M, 10)$ 的 $\thv$ 矩阵并行求解！若 \texttt{do\_\allowbreak{}target\_\allowbreak{}transform=False} 则 \texttt{target\_\allowbreak{}transform=None}（\texttt{y\_test} 保持浮点原始标签）。最后记录字典 \texttt{self.prep\_\allowbreak{}timing = \{"load\_\allowbreak{}convert\_\allowbreak{}s": ..., "standardize\_\allowbreak{}s": ..., "target\_\allowbreak{}transform\_\allowbreak{}s": ...\}} 三项耗时秒数（供结果 JSON 的 \texttt{data\_prep\_timing} 字段输出）。
+  \item \texttt{metric(y\_pred)}（第 218--233 行）：把 \texttt{y\_pred} 和 \texttt{self.y\_test} 都搬到 CPU 转 FP32 numpy；不做 softmax（注释掉的代码说明作者考虑过 softmax，但比较 argmax 时 softmax 单调不改变类别顺序，直接省掉），直接 \texttt{y\_\allowbreak{}pred\_\allowbreak{}cls = np.argmax(y\_\allowbreak{}pred\_\allowbreak{}np, axis=1)}、\texttt{y\_\allowbreak{}test\_\allowbreak{}cls = np.argmax(y\_\allowbreak{}test\_\allowbreak{}np, axis=1)} 各取 10 列里分数最高的那一列下标作为预测类别和真实类别，用 \texttt{accuracy\_score} 算准确率乘 100，返回单键字典 \fn{"acc": acc}。
+\end{enumerate}
+
+\begin{shapebox}[CIFAR-5M 实测数据规模与准备时间]
+实测训练集 \texttt{X\_train} 形状为 $(4{,}001{,}792, 3072)$，测试集 $(1{,}000{,}448, 3072)$（约 400 万和 100 万样本，并非严格整数 5,000,000，但文件名沿用 CIFAR-5M 数据集名称）。两者 FP32 内存合计 $45.797 + 11.449 \approx 57.246\ \text{GiB}$。数据准备耗时取决于磁盘 IO 与是否并发跑其他任务：正式 15k 验收那次与 profiler 运行并发，\texttt{data\_prep\_s} 为 $827.07\ \text{s}$，进程峰值 RSS 达 \textbf{60.76 GiB}（含单分片 uint8 解压临时数组、numpy/torch 转换临时副本和 OS page cache 记账）；单独跑 profiler 时数据准备只需 \textbf{268.07 s}（数据见 \texttt{reports/CIFAR5M\_\allowbreak{}REPORT.md:142-149}）。另外预分配的 \texttt{X\_train} 是 CPU 普通内存（\fn{torch.empty} 没有 \texttt{pin\_memory=True}），正是前面预取器要求的非 pinned 源张量。
+\end{shapebox}
+
+\subsection{\fn{HouseElec}（第 235--277 行）}
+\begin{itemize}
+  \item 路径查找（第 238--247 行）：在 \texttt{DATA\_DIR} 下依次尝试子目录名 \fn{"houseelec"} 和 \fn{"hepc"}，找到存在 \texttt{train\_data.npz} 的那个目录作为根目录；两个都没有则抛 \fn{FileNotFoundError}。
+  \item NPZ 键名特殊：不是大写 \fn{X, Y}，而是小写 \texttt{"x\_\allowbreak{}train", "y\_\allowbreak{}train", "x\_\allowbreak{}test", "y\_\allowbreak{}test"}（测试集读 \texttt{test\_data.npz} 里的 \texttt{x\_test/y\_test}），转 \texttt{torch.from\_\allowbreak{}numpy(...).float()}——注意 \texttt{y\_train} 没有 \fn{unsqueeze(1)}，如果原始 \texttt{y\_train} 是一维向量，这里的标签形状保持一维（\texttt{Joker.\_\_init\_\_} 里 \fn{y.dim() == 1} 会判 \texttt{n\_target=1}；后续 \fn{criterion} 里 \fn{y} 若为 $(b,)$ 而 \fn{alpha} 为 $(b, 1)$ 广播会触发 PyTorch 把 $(b,)$ 右对齐成 $(1, b)$ 再与 $(b, 1)$ 广播成 $(b, b)$ 的维度陷阱！不过 MSD/SUSY/Higgs 都在代码里手动 unsqueeze 了，HouseElec 的数据 NPZ 里 \texttt{y\_train} 本身若存成二维列向量或单样本评估时需注意——现有正式实验主要跑 msd/susy/higgs/cifar5m，我们如实指出这一 shape 前提：损失模块普遍假设 \fn{y} 的列维与 \fn{alpha} 兼容，最好保持 $(N, 1)$ 二维标签）。代码里 \fn{HouseElec} 的 \texttt{target\_transform} 两个分支都设成 \fn{None}。
+  \item \fn{metric}：返回 \fn{"rmse"}（均方根误差）、\fn{"mse"}（均方误差）和 \texttt{"rel\_err"}（与 MSD 一样的逐样本相对误差 RMS）。
+\end{itemize}
+
+\section{全局配置与 CLI 解析：\texttt{src/run\_config.py}}
+
+\subsection{\texttt{\_parse\_incore} 与 \texttt{RuntimeConfig.\_\_init\_\_}（第 14--37 行）}
+\texttt{\_\_incore\_\_} 参数的解析器 \texttt{\_parse\_incore(value)}：若字符串等于 \fn{"auto"} 原样返回 \fn{"auto"}；否则转小写后属于 \fn{"true", "1", "yes"} 返回布尔 \fn{True}，属于 \fn{"false", "0", "no"} 返回布尔 \fn{False}；其他字符串抛 \texttt{argparse.\allowbreak{}ArgumentTypeError}。结合第 64--65 行的参数注册：
+\begin{lstlisting}
+p.add_argument("--incore", nargs="?", const=True, default="auto", type=_parse_incore)
+p.add_argument("--no-incore", dest="incore", action="store_false")
+\end{lstlisting}
+\fn{nargs="?"} 与 \fn{const=True} 的组合产生三种调用形态：
+\begin{itemize}
+  \item 完全不写 \fn{--incore}：得到默认值 \fn{"auto"}；
+  \item 只写 \fn{--incore} 不带后面的值：使用 \fn{const=True}，得到布尔 \fn{True}（强制 in-core）；
+  \item 写 \fn{--incore false} 或 \fn{--incore=auto}：把后面的字符串传给 \texttt{\_parse\_incore}，得到 \fn{False} 或 \fn{"auto"}；
+  \item 写 \fn{--no-incore}：通过 \texttt{store\_false} 设 \fn{incore=False}（强制 out-of-core）。
+\end{itemize}
+单测 \texttt{test\_\allowbreak{}out\_\allowbreak{}of\_\allowbreak{}core\_\allowbreak{}and\_\allowbreak{}rff\_\allowbreak{}flags} 把这三种写法都测了一遍。
+
+\texttt{RuntimeConfig.\_\allowbreak{}\_\allowbreak{}init\_\allowbreak{}\_\allowbreak{}(self, args=None)}（第 25--37 行）的固定流程：
+\begin{enumerate}
+  \item 建 \texttt{argparse.\allowbreak{}ArgumentParser(description="Joker-v2")} 并调 \texttt{self.\_\allowbreak{}add\_\allowbreak{}arguments(parser)} 注册全部参数；\texttt{parser.parse\_\allowbreak{}args(args)} 把结果命名空间转成字典 \texttt{self.\allowbreak{}config = vars(.\allowbreak{}.\allowbreak{}.\allowbreak{})}（也可以像单测一样直接传参数列表 \texttt{RuntimeConfig(["--dataset", .\allowbreak{}.\allowbreak{}.\allowbreak{}])} 给 \fn{args}，生产 \src{experiments.py} 不传 \fn{args}，自动读 \fn{sys.argv[1:]}）。
+  \item 把 \fn{config["device"]} 转为 \fn{torch.device} 对象；把 \fn{config["dtype"]} 里字符串 \fn{"float64"} 或 \fn{"double"} 映射为 \fn{torch.float64}，其余（即 \fn{"float32"}）映射为 \fn{torch.float32}（CLI 的 \fn{choices} 限制只能是这三个字符串之一）。
+  \item 若 \texttt{max\_iter\_subprob} 是 \fn{None}（用户没传 \texttt{--max\_iter\_subprob} 或别名 \fn{--sub}）则设为 \fn{1}——这就是为什么默认每个块子问题只做 1 次二次化/求解的原因。
+  \item 副作用设置全局开关：\texttt{KernelBase.\_\allowbreak{}use\_\allowbreak{}keops = (config["kernel\_\allowbreak{}backend"] != "dense" and not config["no\_\allowbreak{}keops"])}。注意即使选了 \texttt{--kernel-backend flash}，\texttt{\_use\_keops} 仍是 \fn{True}（Flash 白名单不满足的核如 Laplace 或预测回退时仍可用 KeOps）；只有选 \fn{"dense"} 或加 \fn{--no-keops} 才关掉 KeOps。
+  \item \texttt{self.eval\_res = None} 初始化。
+\end{enumerate}
+
+\subsection{全部 CLI 参数分组总表（第 39--108 行）}
+下面按用途分组列出全部参数、默认值和说明（更紧凑速查版另见附录 C）。布尔成对开关（\texttt{argparse.\allowbreak{}BooleanOptionalAction}）表示同时支持 \fn{--flag} 和 \fn{--no-flag} 两种写法。
+
+\begin{table}[htbp]
+\centering
+\caption{任务、损失与数据变换类 CLI 参数}
+\label{tab:cli-task}
+\small
+\begin{tabularx}{\linewidth}{L{3.6cm}L{2.4cm}Y}
+\toprule
+参数名 & 默认值 & 说明与可选值 \\
+\midrule
+\fn{--dataset} & \fn{msd} & \texttt{msd, susy, higgs, houseelec, cifar5m} \\
+\fn{--criterion} & \fn{mse} & \texttt{mse, huber, svm, log, svr} \\
+\fn{--c} & 1.0 & 惩罚参数 $c = 1/\lambda$ \\
+\texttt{--delta\_huber} & 0.5 & Huber 损失阈值 $\delta$ \\
+\texttt{--eps\_insensitive} & 0.1 & SVR 不敏感带宽 $\varepsilon_{\text{ins}}$ \\
+\texttt{--data\_blksz} & 2048 & 外层普通评估块宽 \texttt{data\_blksz}（基类 \texttt{predict\_blk}、非 Flash \texttt{eval\_primal\_dual} 等用） \\
+\texttt{--eval\_blksz} & 4096 & \fn{InexactJoker} 流式预测/验证/primal-dual 分块宽度 \\
+\texttt{--sv\_tol} & \fn{None} & 支持向量筛选阈值（\fn{None} 时 \fn{Joker} 自动取 LogLoss 的 \fn{eps} 或其他损失的 0.0） \\
+\texttt{--do\_transform} / \texttt{--no-do\_transform} & \fn{True}（开关型） & 是否做特征标准化 \\
+\texttt{--do\_\allowbreak{}target\_\allowbreak{}transform} / \texttt{--no-do\_\allowbreak{}target\_\allowbreak{}transform} & \fn{True}（开关型） & 是否做标签/目标变换（二值 $\pm 1$、OvR one-hot 或目标标准化） \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{核函数、RFF 与 Flash 后端类 CLI 参数}
+\label{tab:cli-kernel}
+\small
+\begin{tabularx}{\linewidth}{L{4.3cm}L{2.3cm}Y}
+\toprule
+参数名 & 默认值 & 说明与可选值 \\
+\midrule
+\fn{--kernel} & \fn{rbf} & \texttt{rbf, lap, student, matern, matern12, matern0.\allowbreak{}5, matern32, arccos}（CLI 不含 linear/poly/sigmoid） \\
+\fn{--arc-order} & 0 & ArcCos 阶数，0 或 1（注意只有连字符名 \fn{--arc-order}，没有 \texttt{--arc\_order}；单测专门验证） \\
+\fn{--kernel-sig} & -1.0 & 若 $> 0$ 表示核带宽 $\sigma$，换算 $\gamma$：RBF 取 $0.5/\sigma^2$，lap/matern 系列取 $1/\sigma$；否则用自动估计的 $1/\text{sig2}$ \\
+\texttt{--n\_rff} & -1 & $> 0$ 时使用 \fn{InexactJoker} 的 RFF 特征维数 $M$；$-1$ 表示精确核 \\
+\texttt{--n\_fastfood} & -1 & 当 \texttt{n\_rff} 不大于 0 且 \texttt{n\_fastfood > 0} 时启用 Fastfood 特征 \\
+\fn{--m-chunk} & 16384 & Chunked RFF 的特征维分块宽度 \\
+\texttt{--psi-cache-cap-mib} & 1024 & \texttt{psi\_cache} BF16 缓存容量上限（MiB） \\
+\texttt{--rff-projection-precision} & \fn{auto} & \fn{auto, fp32, tf32}：RFF 投影矩阵乘精度规则 \\
+\fn{--kernel-backend} & \fn{auto} & \texttt{auto, flash, dense, keops} \\
+\fn{--storage-dtype} & \fn{bf16} & \texttt{bf16, fp16, tf32, fp32}（Flash 坐标存储类型；tf32 与 fp32 都是 FP32 存储） \\
+\texttt{--allow\_tf32} / \texttt{--no-allow\_tf32} & \fn{True}（开关型） & Flash \fn{tl.dot} 的 TF32 开关（同时影响 RFF \texttt{projection\_tf32} 的 auto 判定） \\
+\fn{--no-keops} & \fn{False} & 加上后全局关掉 KeOps（\texttt{KernelBase.\_\allowbreak{}use\_\allowbreak{}keops=False}） \\
+\fn{--split-n} & \fn{None} & 手动指定 cross 方向 Split-N 份数（\fn{None} 用 \texttt{auto\_split}） \\
+\fn{--kernel-warps} & 4 & Triton kernel 的 \texttt{num\_warps} \\
+\fn{--kernel-stages} & 2 & Triton kernel 的 \texttt{num\_stages}（软流水级数） \\
+\texttt{--precision-schedule} & \fn{bf16} & \texttt{bf16, bf16\_\allowbreak{}tf32, bf16\_\allowbreak{}fp32}：85\% 步后精度切换计划 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{外层 DBCD、out-of-core 与求解器类 CLI 参数}
+\label{tab:cli-solver}
+\small
+\begin{tabularx}{\linewidth}{L{3.8cm}L{2.5cm}Y}
+\toprule
+参数名 & 默认值 & 说明 \\
+\midrule
+\fn{--blksz} & 2048 & 优化块宽（传给 \texttt{opt\_blksz}） \\
+\texttt{--data\_blksz} / \texttt{--eval\_blksz} & 2048 / 4096 & 见表 \ref{tab:cli-task} \\
+\fn{--incore} / \fn{--no-incore} & \fn{"auto"} & 是否让数据常驻 GPU（解析规则见上节） \\
+\fn{--prefetch-mode} & \fn{async} & \fn{async} 或 \fn{sync} \\
+\fn{--prefetch-profile} & \fn{False} & 开启后记录预取 H2D event 计时样本（\fn{--prefetch-profile} 是 \texttt{store\_true} 开关） \\
+\texttt{--blk\_strategy} & \fn{random} & \fn{random} 或 \fn{cyclic} \\
+\texttt{--max\_iter} & 10000 & 外层 DBCD 迭代步数 \\
+\texttt{--max\_iter\_subprob}（别名 \fn{--sub}） & \fn{None}（归一化为 1） & 内层非二次损失的 SQP 二次化轮数 \texttt{max\_iter} \\
+\fn{--optim} & \fn{superadmm} & \fn{superadmm} 或 \fn{admm}（二者等价） \\
+\fn{--device} & \fn{cuda:0} & 计算设备字符串（可传 \fn{cpu}） \\
+\fn{--dtype} & \fn{float32} & \texttt{float32, float64, double} \\
+\fn{--physical-shuffle} / \texttt{--no-physical-shuffle} & \fn{None}（开关型） & 物理洗牌开关；\fn{None} 时 Flash 默认开、其他默认关 \\
+\fn{--seed} & 42 & 随机种子 \\
+\texttt{--admm\_max\_iter}（别名 \texttt{--admm\_iter}） & 60 & ADMM 最大轮数 \texttt{max\_iter} \\
+\fn{--alpha} & 8.0 & 惩罚增长因子 $\alpha_{\text{grow}}$（不是模型对偶变量） \\
+\fn{--stop-mode} & \texttt{eps\_cert} & \texttt{eps\_cert} 或 \fn{kkt} \\
+\fn{--eps-target} & 0.25 & 证书停机阈值 \\
+\fn{--rbound} & 1e4 & 惩罚上限 \fn{rbound} \\
+\fn{--rho0} & 1.0 & 初始惩罚 \fn{rho0} \\
+\fn{--sigma} & 1e-6 & 近端对角常数 \fn{sigma} \\
+\fn{--guard} & \fn{stagnation} & \fn{stagnation} 或 \fn{none}（仅 \fn{kkt} 模式用） \\
+\texttt{--eps\_abs}, \texttt{--eps\_rel}, \texttt{--kkt\_tol} & 1e-8, 0.0, 1e-6 & \fn{kkt} 残差容差与兼容保留参数 \texttt{kkt\_tol} \\
+\texttt{--cg\_tol}, \texttt{--cg\_max\_iter} & 0.25, 10 & \fn{kkt} PCG 参数 \\
+\fn{--cg-steps} & 10 & 固定步 PCG 步数 \texttt{cg\_steps}（生产默认 10，独立微基准推荐 8） \\
+\fn{--window} & 4 & Graph 捕获窗口与证书检查间隔 \\
+\fn{--use-graph} / \fn{--no-use-graph} & \fn{True}（开关型） & 是否启用 CUDA Graph \\
+\fn{--compile-pcg} / \fn{--no-compile-pcg} & \fn{True}（开关型） & 是否启用 \fn{torch.compile} 编译 PCG \\
+\fn{--collect-stats} & \fn{False} & 开启求解器额外统计（会引入 \fn{.item()} 同步，改变性能测量！） \\
+\texttt{--admm\_verbose} & \fn{False} & 打印 ADMM 内部日志 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[htbp]
+\centering
+\caption{日志、验证、输出与隐藏兼容参数}
+\label{tab:cli-log}
+\small
+\begin{tabularx}{\linewidth}{L{3.8cm}L{2.4cm}Y}
+\toprule
+参数名 & 默认值 & 说明 \\
+\midrule
+\texttt{--verbose\_freq} & 5000 & 外层每多少步做一次验证/记录（0 表示关闭周期验证） \\
+\texttt{--verbose\_\allowbreak{}primal\_\allowbreak{}dual} & \fn{False} & 周期日志里额外算 primal/dual 目标（很耗时，默认关） \\
+\texttt{--final-primal-dual} / \texttt{--no-final-primal-dual} & \fn{True}（开关型） & 训练结束后是否计算最终 primal/dual/gap \\
+\texttt{--validate-during-fit} & \fn{False} & 训练中周期验证是否用测试集 \texttt{X\_test, y\_test}（开启后 \texttt{ms\_per\_outer} 里的 \texttt{fit\_wall\_s} 会包含周期验证耗时） \\
+\fn{--progress} & \fn{False} & 是否显示 \fn{tqdm} 进度条 \\
+\fn{--output} & \fn{None} & JSON 输出文件路径（\fn{type=Path}） \\
+\fn{--csv} & \fn{False} & 是否向 CSV 汇总表追加一行 \\
+\texttt{--max\_\allowbreak{}trust\_\allowbreak{}region\_\allowbreak{}size}, \texttt{--region\_shrink\_freq}, \texttt{--region\_shrink\_rate}, \texttt{--box\_mode} & 16, 1000, 0.5, \fn{"face"} & \textbf{隐藏兼容参数}（\texttt{help=argparse.SUPPRESS}）：能被解析并出现在 \texttt{full\_config()} 里，但不在 \fn{--help} 显示，也不传给 \texttt{model\_kwargs()} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{模型与组件工厂辅助方法（第 110--153 行）}
+\begin{itemize}
+  \item \texttt{get\_task()}：调 \texttt{make\_task} 并传 \texttt{do\_transform} 和 \texttt{do\_target\_transform}。
+  \item \texttt{get\_criterion()}：调 \texttt{make\_criterion}，同时把 \texttt{c, delta, eps, dtype} 四个值都传进 \fn{kwargs}——工厂 \texttt{make\_criterion} 内部只取自己关心的键，多余键被忽略，因此一个调用兼容全部 5 种损失！
+  \item \texttt{get\_\allowbreak{}kernel(self, gamma=1.0, d=2)}：若 \texttt{kernel\_sig > 0} 按上面规则换算 \fn{gamma}，然后调 \texttt{make\_\allowbreak{}kernel(kernel, gamma=gamma, degree=d, order=self.config["arc\_\allowbreak{}order"])}。注意这里把 \fn{degree=d} 传入（\texttt{make\_kernel} 只对 \fn{"poly"} 用 \fn{degree}，默认其他核忽略它）。还要提醒 \fn{gamma} 自动估计逻辑不在 \texttt{get\_kernel} 里，而在 \src{experiments.py}（下面讲），并且 \fn{Laplace} 默认也是用 L2 距离平方均值算的 \fn{gamma = 1/sig2}，而不是 L1 距离——CIFAR Laplace 实测 \texttt{gamma=0.000162590557} 正是这么来的。
+  \item \texttt{model\_kwargs(self)}（第 137--153 行）：返回传给 \fn{Joker}/\fn{InexactJoker} 构造器的 \fn{**kwargs} 字典。键白名单是 39 个键（涵盖 \texttt{optim, admm\_\allowbreak{}max\_\allowbreak{}iter, alpha, ..., kernel\_\allowbreak{}backend, storage\_\allowbreak{}dtype, ..., prefetch\_\allowbreak{}mode, prefetch\_\allowbreak{}profile, rff\_\allowbreak{}projection\_\allowbreak{}precision}）。第一遍用 \texttt{\{key: cfg[key] for key in keys if cfg.\allowbreak{}get(key) is not None\}} 把 \fn{None} 值过滤掉（比如 \texttt{split\_n=None}、\texttt{sv\_tol=None}、\texttt{physical\_\allowbreak{}shuffle=None} 不会传下去，让模型构造器自己用默认逻辑处理 \fn{None}）；随后又\textbf{无条件强制写入 4 个键}（第 149--152 行）：\texttt{stop\_\allowbreak{}mode, eps\_\allowbreak{}target, use\_\allowbreak{}graph, compile\_\allowbreak{}pcg}——这 4 个本来默认就非 \fn{None}，强制写入只是防御性保险。注意 \texttt{max\_region\_size}、\texttt{box\_mode}、\fn{output} 等不在 \texttt{model\_kwargs} 键列表里。
+  \item \texttt{full\_config()}：直接返回 \fn{self.config} 字典本身（包含所有解析后的参数，含 \fn{device}/\fn{dtype} 对象和隐藏参数）。
+  \item \texttt{collect\_\allowbreak{}result(result)}：把结果字典存到 \texttt{self.eval\_res}。
+  \item \fn{summary(result)}（CSV 输出，第 161--167 行）：把 \fn{config}、\fn{result} 合并并加 \texttt{"machine": MACHINE\_\allowbreak{}NAME} 键，构造单行 \fn{pandas.DataFrame}，追加写入到 \texttt{Path("reports") / f"\{dataset\}\_\allowbreak{}run\_\allowbreak{}summary\_\allowbreak{}\{MACHINE\_\allowbreak{}NAME\}.csv"}（相对当前工作目录下的 \fn{reports/} 文件夹，不存在则 \fn{mkdir} 创建；\texttt{header=not filename.\allowbreak{}exists()} 保证文件不存在时才写表头，后续追加不重复表头；该写入仅在传入 \fn{--csv} 时触发）。
+\end{itemize}
+
+\section{实验主脚本 \fn{src/experiments.py} 逐行流程}
+这是 README 中所有复现命令的执行入口。入口只有 \fn{main()}（第 28--148 行）和 JSON 序列化辅助函数 \texttt{\_json\_value}（第 16--25 行：把 \fn{torch.dtype}、\fn{torch.device}、\fn{pathlib.Path} 转成字符串，把 \fn{numpy.generic} 标量用 \fn{.item()} 转成 Python 数值，递归处理 dict 和 list/tuple）。
+
+\subsection{第 1 阶段：数据加载、随机种子与 \fn{gamma} 估计（第 29--46 行）}
+\begin{lstlisting}
+data_start = time.perf_counter()
+run_config = RuntimeConfig()
+cfg = run_config.full_config()
+random.seed(cfg["seed"])
+np.random.seed(cfg["seed"])
+torch.manual_seed(cfg["seed"])
+task = run_config.get_task()
+X_train, y_train, X_test, y_test = task.load_data()
+pairwise = torch.pdist(X_train[:10000])
+sig2 = pairwise.square_().mean()
+del pairwise
+data_prep_s = time.perf_counter() - data_start
+data_prep_peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+print(f"data train={tuple(X_train.shape)} test={tuple(X_test.shape)} "
+      f"gamma={1 / sig2.item():.9g} prep_s={data_prep_s:.3f}", flush=True)
+\end{lstlisting}
+\begin{itemize}
+  \item 固定三种 RNG 种子（\fn{random}, \fn{np.random}, \texttt{torch.manual\_seed}），注意 \fn{RuntimeConfig()} 先执行，所以数据装载在它之后开始计时。
+  \item 用训练集前 10,000 个样本 \texttt{X\_train[:10000]} 计算两两欧氏距离 \fn{torch.pdist}（输出长度为 $\binom{10000}{2} \approx 5 \times 10^7$ 的一维张量，占约 $200\ \text{MB}$ FP32，计算在 CPU 上——此时 \texttt{X\_train} 还在 CPU），算这些距离的平方均值 \fn{sig2}，然后 \fn{del pairwise} 立即释放 200 MB 临时张量。默认核参数取 \fn{gamma = 1 / sig2}（RBF 中即 $\exp(-\|x-y\|^2/\text{sig2})$；用户传了 \fn{--kernel-sig} 时 \texttt{get\_kernel} 内部会覆盖这个 \fn{gamma}，但打印行显示的 \fn{gamma} 仍是自动估计的 \fn{1/sig2}）。
+  \item \texttt{data\_prep\_s} 包含 NPZ 加载、标准化、one-hot 和这次 \fn{pdist} 带宽估计的总耗时。峰值内存 \texttt{data\_prep\_peak\_rss} 用 Linux 的 \texttt{resource.getrusage(RUSAGE\_\allowbreak{}SELF).ru\_\allowbreak{}maxrss}（单位是 KiB，乘 1024 得字节数）——它是进程生命周期的历史最高常驻内存峰值，而不是精确某一瞬间值。
+\end{itemize}
+
+\subsection{第 2 阶段：计时起点与模型构造（第 47--77 行）}
+\begin{lstlisting}
+criterion = run_config.get_criterion()
+kernel = run_config.get_kernel(gamma=1 / sig2, d=X_train.size(1))
+model_kw = run_config.model_kwargs()
+if cfg["device"].type == "cuda":
+    torch.cuda.set_device(cfg["device"])
+    torch.cuda.reset_peak_memory_stats(cfg["device"])
+total_start = time.perf_counter()
+init_start = total_start
+\end{lstlisting}
+\textbf{计时口径的关键边界}：\texttt{total\_start} 在数据加载、\fn{gamma} 估计、criterion/kernel 构造、CUDA 设备设置\textbf{之后}才启动！所以在输出 JSON 里：
+\begin{itemize}
+  \item \texttt{total\_s} \textbf{不包含数据准备时间}（数据准备单独记为 \texttt{data\_prep\_s}），但包含模型初始化（含 RFF 权重采样与缓冲分配）、Flash 初始化、第一次训练触发的 JIT 编译与 CUDA Graph 捕获、整个 \fn{fit}（含周期验证若开启）、最终全量 \fn{predict}、最终 \texttt{eval\_primal\_dual} 和可行性检查。README 里说的“数据准备后的端到端时间”就是指 \texttt{total\_s}。
+\end{itemize}
+
+模型构造分支（第 65--74 行）：
+\begin{itemize}
+  \item \texttt{cfg["n\_rff"] > 0}：实例化 \texttt{InexactJoker(X\_\allowbreak{}train, y\_\allowbreak{}train, n\_\allowbreak{}features=cfg["n\_\allowbreak{}rff"], feature\_\allowbreak{}type="rff", **common)}（\fn{common} 里打包了 \texttt{dtype, kernel, criterion, device, opt\_\allowbreak{}blksz=cfg["blksz"], data\_\allowbreak{}blksz=cfg["data\_\allowbreak{}blksz"], incore=cfg["incore"]} 和 \texttt{**model\_kw}——注意如果 \texttt{model\_kw} 里出现和 \fn{common} 显式键重名的键会直接 TypeError，但它们互不重叠所以安全）。
+  \item 否则 \texttt{cfg["n\_\allowbreak{}fastfood"] > 0}：\texttt{InexactJoker(..., n\_\allowbreak{}features=cfg["n\_\allowbreak{}fastfood"], feature\_\allowbreak{}type="fastfood", ...)}。
+  \item 否则：精确模型 \texttt{Joker(X\_\allowbreak{}train, y\_\allowbreak{}train, **common)}。
+\end{itemize}
+
+构造完成后若设备是 CUDA 执行一次 \texttt{torch.cuda.synchronize} 确保初始化的 GPU 任务都完成再记 \texttt{init\_s}（所以 \texttt{init\_s} 只包含模型构造、不包含后面 \fn{fit} 里的 CUDA Graph 捕获/JIT 编译——Graph 捕获是在第一次调用 \fn{minimize} 时懒触发的！）。
+
+\subsection{第 3 阶段：训练与最终评估计时（第 78--105 行）}
+\begin{itemize}
+  \item 在 \texttt{fit\_start} 记录后开始调 \fn{model.fit(...)}，传入 \texttt{max\_\allowbreak{}iter, max\_\allowbreak{}iter\_\allowbreak{}subprob, verbose\_\allowbreak{}freq, blk\_\allowbreak{}strategy}；只有当 \texttt{cfg["validate\_\allowbreak{}during\_\allowbreak{}fit"]} 为 \fn{True} 时才传 \texttt{val\_\allowbreak{}x=X\_\allowbreak{}test, val\_\allowbreak{}y=y\_\allowbreak{}test, metric=task.metric}，否则 \texttt{val\_\allowbreak{}x=None, val\_\allowbreak{}y=None}（基类 \fn{fit} 里 \texttt{if val\_\allowbreak{}x is not None and val\_\allowbreak{}y is not None} 判断不建验证块）。另传 \texttt{verbose\_primal\_dual} 和 \fn{progress}。结束后记 \texttt{fit\_\allowbreak{}wall\_\allowbreak{}s = perf\_\allowbreak{}counter() - fit\_\allowbreak{}start}。
+  \item 最终评估段（\texttt{eval\_start} 起）：
+\end{itemize}
+  \begin{enumerate}
+    \item \texttt{prediction = model.predict(X\_\allowbreak{}test, y\_\allowbreak{}test)}（Flash 模型内部把 \texttt{X\_test} 搬到 GPU 一次算完；\fn{InexactJoker} 流式分块预测）；
+    \item \texttt{eval\_\allowbreak{}res = \{key: float(value) for ... task.metric(prediction).items()\}} 算测试指标（\texttt{mse-raw/rel\_err} 或 \fn{f1/auc/acc}）；
+    \item 若 \texttt{final\_primal\_dual} 为真（默认开），调 \texttt{model.eval\_\allowbreak{}primal\_\allowbreak{}dual()} 得 \fn{(primal, dual)}，写入 \texttt{primal\_\allowbreak{}objective, dual\_\allowbreak{}objective, dual\_\allowbreak{}gap = primal - dual}；
+    \item \textbf{独立复核盒约束违反量}（第 97--99 行）：重新调 \texttt{lower, upper = criterion.\allowbreak{}box(model.\allowbreak{}y.\allowbreak{}to(device=model.\allowbreak{}device, dtype=model.\allowbreak{}dtype))}（用 GPU 上的 \fn{model.y} 生成上下界，形状广播匹配 \fn{model.alpha}），计算 \texttt{violation = torch.maximum(lower - model.alpha, model.alpha - upper).clamp\_\allowbreak{}min(0).max()}——这个公式同时捕捉“低于下界多少（\fn{lower - alpha} 为正）”和“高于上界多少（\fn{alpha - upper} 为正）”，负值全部截为 0，取全局最大值。因为 \fn{Joker} 里 Huber 上下界是有限值而 MSE 上下界是 $\pm\infty$，注意 \fn{lower - alpha} 在 \fn{lower = -inf} 时得 \fn{-inf}（\fn{max} 里不会胜出），安全无 \fn{NaN}（只有当 \fn{alpha} 本身为 \fn{inf} 时才可能 \fn{-inf - inf = -inf} 或 \fn{inf - inf = NaN}，但前面已验证 \texttt{alpha\_finite=True}）。写入 \texttt{box\_violation} 和 \texttt{alpha\_\allowbreak{}finite = bool(torch.isfinite(model.alpha).all().item())} 以及 \texttt{n\_\allowbreak{}sv = int(model.n\_\allowbreak{}sv)}；
+    \item CUDA 同步后记录 \texttt{prediction\_eval\_s} 和总耗时 \texttt{total\_s}。因此 \texttt{total\_s} 包含：\texttt{init\_s} + \texttt{fit\_wall\_s} + \texttt{prediction\_eval\_s}（三段相加，实测 MSD Huber：$0.1827 + 41.4360 + 0.2155 = 41.8342\ \text{s}$ 完全吻合）。
+  \end{enumerate}
+
+\subsection{第 4 阶段：溯源信息、JSON 输出与 CSV（第 106--148 行）}
+\begin{itemize}
+  \item 获取代码 commit：用 \texttt{subprocess.check\_\allowbreak{}output(["git", "rev-parse", "HEAD"], cwd=Path(\_\allowbreak{}\_\allowbreak{}file\_\allowbreak{}\_\allowbreak{}).resolve().parents[1], text=True)} 在仓库根目录查询当前 Git 提交哈希，失败（非 git 仓库或没装 git）捕获异常置为 \fn{"unknown"}。
+  \item 构造巨型结果字典 \fn{result}，除了上面各指标外还包含：
+\end{itemize}
+  \begin{itemize}
+    \item 时间细分：\texttt{total\_\allowbreak{}s, init\_\allowbreak{}s, fit\_\allowbreak{}wall\_\allowbreak{}s, fit\_\allowbreak{}internal\_\allowbreak{}s（即 model.fit\_\allowbreak{}time）, prediction\_\allowbreak{}eval\_\allowbreak{}s, data\_\allowbreak{}prep\_\allowbreak{}s, data\_\allowbreak{}prep\_\allowbreak{}peak\_\allowbreak{}rss\_\allowbreak{}bytes, data\_\allowbreak{}prep\_\allowbreak{}timing（CIFAR 有值其他为 None）}；
+    \item \texttt{ms\_\allowbreak{}per\_\allowbreak{}outer = 1000 * fit\_\allowbreak{}wall\_\allowbreak{}s / max\_\allowbreak{}iter}（单位 ms/外层步——注意它用的是含周期验证的 \texttt{fit\_wall\_s}，所以如果开启了 \texttt{--validate-during-fit}，这个 \texttt{ms\_per\_outer} 会把周期验证时间摊进去！例如 CIFAR 正式 15k 开了 \texttt{--validate-during-fit}，\texttt{ms\_per\_outer = 66.54} ms 而纯训练 \texttt{train\_\allowbreak{}time / 15000 = 50.89} ms，就是差在周期验证上）；
+    \item 路径与后端状态：\texttt{incore\_actual}（\fn{InexactJoker} 有 \fn{self.incore} 属性，基类没有所以默认 \fn{True}）、\texttt{rff\_\allowbreak{}projection\_\allowbreak{}precision\_\allowbreak{}actual}、\texttt{rff\_cache\_enabled}（非 RFF 后端则为 \fn{None}）、\texttt{prefetch\_stats}；
+    \item 显存峰值：\texttt{peak\_\allowbreak{}memory\_\allowbreak{}allocated\_\allowbreak{}bytes = torch.cuda.max\_\allowbreak{}memory\_\allowbreak{}allocated(device)}（进程自上次 reset 以来分配器实际分配出去的最大字节数）和 \texttt{peak\_\allowbreak{}memory\_\allowbreak{}reserved\_\allowbreak{}bytes = torch.cuda.max\_\allowbreak{}memory\_\allowbreak{}reserved(device)}（缓存分配器向 CUDA 驱动保留/持有的显存峰值，总是 $\ge$ allocated，因为空闲块留在分配器池子里不还给驱动——所以 \fn{reserved} 偏大是正常的 PyTorch 缓存机制，不是内存泄漏）。非 CUDA 设备这两个值为 0；
+    \item 环境与溯源：\fn{gamma}、\texttt{device\_name}、\texttt{sm\_count}、\texttt{torch\_version}、\fn{commit}、\fn{command}（\fn{" ".join(sys.argv)} 完整命令行字符串）、\fn{config}（经过 \texttt{\_json\_value} 序列化的全部 CLI 参数）、\texttt{fit\_history}（列表，所有 checkpoint 字典）。
+  \end{itemize}
+\begin{itemize}
+  \item 输出：把 \fn{result} 用 \texttt{json.\allowbreak{}dumps(.\allowbreak{}.\allowbreak{}.\allowbreak{}, indent=2)} 格式化为带缩进的 JSON 字符串并打印到 stdout（\fn{flush=True} 立即刷新——所以 shell 用 \fn{> xxx.log} 重定向时得到的 \fn{.log} 文件内容是前面两行摘要行加最后的完整 JSON 文本！我们后面用脚本核对 \fn{.log} 时就是从里面解析 JSON 段）。若传了 \fn{--output}，自动 \texttt{mkdir(parents=True, exist\_\allowbreak{}ok=True)} 并把文本写入该文件。若 \fn{--csv} 则调 \texttt{run\_\allowbreak{}config.summary(result)} 追加 CSV。
+\end{itemize}
+
+从命令行参数解析到 \fn{reports/*.json} 落盘的完整链路已经对齐到代码行。接下来的问题是：这条链路上实现的算法与算子是否正确，以及第 \ref{ch:infra} 章预期的各项加速是否在测量与 profiler 数据中兑现——第 \ref{ch:testing} 章用测试与基准结果回答这两个问题。
