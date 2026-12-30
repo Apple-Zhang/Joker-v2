@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ipynb_checkpoints/
 *.nsys-rep
 *.nsys-stats
 *.sqlite

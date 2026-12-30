@@ -144,6 +144,19 @@ CUDA_VISIBLE_DEVICES=0 uv run python src/experiments.py \
   --verbose_freq 500 --seed 42 --output reports/susy_svm_lap.json
 ```
 
+### Interactive SUSY from-scratch notebook
+
+`notebooks/susy_from_scratch_demo.ipynb` trains SUSY from a zero-dual initialization and logs reproducibility settings (package and driver versions, CPU/GPU specs, Git commit and dirty state, seeds and precision flags), plots training curves and ROC/confusion-matrix diagnostics, reports full-test metrics, and optionally repeats training from the same seed to verify reproducibility. A pre-executed version is included with outputs.
+
+```bash
+uv sync --group notebook
+uv run --group notebook python -m ipykernel install --user \
+  --name joker-v2 --display-name "Python (joker-v2)"
+uv run --group notebook jupyter lab notebooks/susy_from_scratch_demo.ipynb
+```
+
+Select the `Python (joker-v2)` kernel. Set `DEVICE_REQUEST` in the first code cell or export `JOKER_GPU=<index>` to pin a specific GPU (default: `auto`).
+
 ### Out-of-core CIFAR-5M
 
 ```bash

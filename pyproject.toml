@@ -16,6 +16,13 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest>=8"]
+notebook = [
+    "ipykernel>=6.29",
+    "jupyterlab>=4.0",
+    "matplotlib>=3.8",
+    "nbclient>=0.10",
+    "nbformat>=5.10",
+]
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu126" }
